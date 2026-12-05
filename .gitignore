@@ -1,0 +1,13 @@
+# Local database
+data/
+
+# Build output
+bin/
+*.exe
+
+# Go test and coverage files
+*.test
+coverage.out
+
+# IDE settings
+.vscode/
