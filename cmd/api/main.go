@@ -4,37 +4,24 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
-	"sync"
+	"os"
 	"time"
+
+	"github.com/dharshini0107/nexus/internal/jobs"
+	"github.com/dharshini0107/nexus/internal/storage"
 )
 
-type Job struct {
-	ID        string          `json:"id"`
-	Type      string          `json:"type"`
-	Payload   json.RawMessage `json:"payload"`
-	Status    string          `json:"status"`
-	CreatedAt time.Time       `json:"created_at"`
-}
-
 type Server struct {
-	mu   sync.RWMutex
-	jobs map[string]Job
+	store storage.JobStore
 }
 
 type CreateJobRequest struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
-}
-
-func newID() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +35,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 
 	var req CreateJobRequest
+
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 
@@ -63,13 +51,11 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var extra any
-	if err := decoder.Decode(&extra); err != nil {
-		if err != io.EOF {
-			http.Error(w, "request must contain one JSON object",
-				http.StatusBadRequest)
-			return
-		}
-	} else {
+	if err := decoder.Decode(&extra); err != io.EOF {
+		http.Error(w, "request must contain one JSON object",
+			http.StatusBadRequest)
+		return
+	} else if err.Error() != "EOF" {
 		http.Error(w, "request must contain one JSON object",
 			http.StatusBadRequest)
 		return
@@ -82,7 +68,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job := Job{
+	job := jobs.Job{
 		ID:        id,
 		Type:      req.Type,
 		Payload:   req.Payload,
@@ -90,9 +76,12 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 
-	s.mu.Lock()
-	s.jobs[id] = job
-	s.mu.Unlock()
+	if err := s.store.Create(r.Context(), job); err != nil {
+		log.Printf("failed to persist job: %v", err)
+		http.Error(w, "could not create job",
+			http.StatusInternalServerError)
+		return
+	}
 
 	writeJSON(w, http.StatusCreated, job)
 }
@@ -100,16 +89,31 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
-	s.mu.RLock()
-	job, exists := s.jobs[id]
-	s.mu.RUnlock()
+	job, err := s.store.Get(r.Context(), id)
 
-	if !exists {
+	if errors.Is(err, storage.ErrNotFound) {
 		http.Error(w, "job not found", http.StatusNotFound)
 		return
 	}
 
+	if err != nil {
+		log.Printf("failed to retrieve job: %v", err)
+		http.Error(w, "could not retrieve job",
+			http.StatusInternalServerError)
+		return
+	}
+
 	writeJSON(w, http.StatusOK, job)
+}
+
+func newID() (string, error) {
+	b := make([]byte, 16)
+
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(b), nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -119,8 +123,18 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func main() {
+	if err := os.MkdirAll("data", 0755); err != nil {
+		log.Fatal(err)
+	}
+
+	store, err := storage.OpenSQLite("data/nexus.db")
+	if err != nil {
+		log.Fatal("database initialization failed: ", err)
+	}
+	defer store.Close()
+
 	server := &Server{
-		jobs: make(map[string]Job),
+		store: store,
 	}
 
 	mux := http.NewServeMux()
