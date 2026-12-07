@@ -1,4 +1,3 @@
-
 package storage
 
 import (
@@ -56,7 +55,7 @@ func TestConcurrentWorkersDoNotClaimSameJob(t *testing.T) {
 			workerID := fmt.Sprintf("worker-%d", workerNumber)
 
 			for {
-				job, err := store.ClaimNext(ctx, workerID)
+				job, err := store.ClaimNext(ctx, workerID, 30*time.Second)
 
 				if errors.Is(err, ErrNoJobs) {
 					return

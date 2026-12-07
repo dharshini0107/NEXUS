@@ -1,4 +1,3 @@
-
 package storage
 
 import (
@@ -41,7 +40,9 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			created_at TEXT NOT NULL,
 			worker_id TEXT,
 			result TEXT,
-			error TEXT
+			error TEXT,
+            lease_until INTEGER,
+            fencing_token INTEGER NOT NULL DEFAULT 0
 		);
 	`)
 	if err != nil {
@@ -57,6 +58,8 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		{"worker_id", "TEXT"},
 		{"result", "TEXT"},
 		{"error", "TEXT"},
+		{"lease_until", "INTEGER"},
+		{"fencing_token", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, column.name, column.definition); err != nil {
 			db.Close()
@@ -130,9 +133,13 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	var job jobs.Job
 	var payload, createdAt string
 	var result, failure sql.NullString
+	var workerID sql.NullString
+	var leaseUntil sql.NullInt64
 
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, type, payload, status, created_at, result, error
+		SELECT
+			id, type, payload, status, created_at,
+			result, error, worker_id, lease_until, fencing_token
 		FROM jobs
 		WHERE id = ?
 	`, id).Scan(
@@ -143,6 +150,9 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		&createdAt,
 		&result,
 		&failure,
+		&workerID,
+		&leaseUntil,
+		&job.FencingToken,
 	)
 
 	if errors.Is(err, sql.ErrNoRows) {
@@ -162,6 +172,14 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		job.Error = failure.String
 	}
 
+	if workerID.Valid {
+		job.WorkerID = workerID.String
+	}
+
+	if leaseUntil.Valid {
+		job.LeaseUntil = leaseUntil.Int64
+	}
+
 	job.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
 		return jobs.Job{}, err
@@ -171,15 +189,28 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 }
 
 // ClaimNext atomically claims the oldest queued job.
+
+// ClaimNext atomically claims the oldest queued or expired job.
 func (s *SQLiteStore) ClaimNext(
 	ctx context.Context,
 	workerID string,
+	leaseDuration time.Duration,
 ) (jobs.Job, error) {
+	if workerID == "" {
+		return jobs.Job{}, errors.New("worker ID cannot be empty")
+	}
+	if leaseDuration < time.Millisecond {
+		return jobs.Job{}, errors.New("lease duration must be at least 1ms")
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return jobs.Job{}, err
 	}
 	defer tx.Rollback()
+
+	now := time.Now().UnixMilli()
+	leaseUntil := time.Now().Add(leaseDuration).UnixMilli()
 
 	var job jobs.Job
 	var payload, createdAt string
@@ -188,9 +219,13 @@ func (s *SQLiteStore) ClaimNext(
 		SELECT id, type, payload, status, created_at
 		FROM jobs
 		WHERE status = 'queued'
+		   OR (
+				status = 'running'
+				AND (lease_until IS NULL OR lease_until <= ?)
+		   )
 		ORDER BY created_at ASC, id ASC
 		LIMIT 1
-	`).Scan(
+	`, now).Scan(
 		&job.ID,
 		&job.Type,
 		&payload,
@@ -207,9 +242,19 @@ func (s *SQLiteStore) ClaimNext(
 
 	result, err := tx.ExecContext(ctx, `
 		UPDATE jobs
-		SET status = 'running', worker_id = ?
-		WHERE id = ? AND status = 'queued'
-	`, workerID, job.ID)
+		SET status = 'running',
+		    worker_id = ?,
+		    lease_until = ?,
+		    fencing_token = fencing_token + 1
+		WHERE id = ?
+		  AND (
+				status = 'queued'
+				OR (
+					status = 'running'
+					AND (lease_until IS NULL OR lease_until <= ?)
+				)
+		  )
+	`, workerID, leaseUntil, job.ID, now)
 
 	if err != nil {
 		return jobs.Job{}, err
@@ -219,9 +264,17 @@ func (s *SQLiteStore) ClaimNext(
 	if err != nil {
 		return jobs.Job{}, err
 	}
-
 	if affected != 1 {
 		return jobs.Job{}, ErrNoJobs
+	}
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT fencing_token
+		FROM jobs
+		WHERE id = ?
+	`, job.ID).Scan(&job.FencingToken)
+	if err != nil {
+		return jobs.Job{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -230,6 +283,8 @@ func (s *SQLiteStore) ClaimNext(
 
 	job.Payload = []byte(payload)
 	job.Status = "running"
+	job.WorkerID = workerID
+	job.LeaseUntil = leaseUntil
 
 	job.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
@@ -239,26 +294,31 @@ func (s *SQLiteStore) ClaimNext(
 	return job, nil
 }
 
-// Complete marks a running job as completed.
-func (s *SQLiteStore) Complete(
+// Heartbeat extends an active job's lease.
+// An expired lease cannot be revived.
+func (s *SQLiteStore) Heartbeat(
 	ctx context.Context,
 	id string,
 	workerID string,
-	result []byte,
+	fencingToken int64,
+	leaseDuration time.Duration,
 ) error {
-	if !json.Valid(result) {
-		return errors.New("result must be valid JSON")
+	if leaseDuration < time.Millisecond {
+		return errors.New("lease duration must be at least 1ms")
 	}
+
+	now := time.Now().UnixMilli()
+	newLeaseUntil := time.Now().Add(leaseDuration).UnixMilli()
 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
-		SET status = 'completed',
-		    result = ?,
-		    error = NULL
+		SET lease_until = ?
 		WHERE id = ?
 		  AND status = 'running'
 		  AND worker_id = ?
-	`, string(result), id, workerID)
+		  AND fencing_token = ?
+		  AND lease_until > ?
+	`, newLeaseUntil, id, workerID, fencingToken, now)
 
 	if err != nil {
 		return err
@@ -268,7 +328,6 @@ func (s *SQLiteStore) Complete(
 	if err != nil {
 		return err
 	}
-
 	if affected != 1 {
 		return ErrOwnershipLost
 	}
@@ -276,21 +335,33 @@ func (s *SQLiteStore) Complete(
 	return nil
 }
 
-// Fail marks a running job as failed.
-func (s *SQLiteStore) Fail(
+// Complete marks a job completed only if ownership is still valid.
+func (s *SQLiteStore) Complete(
 	ctx context.Context,
 	id string,
 	workerID string,
-	reason string,
+	fencingToken int64,
+	result []byte,
 ) error {
+	if !json.Valid(result) {
+		return errors.New("result must be valid JSON")
+	}
+
+	now := time.Now().UnixMilli()
+
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
-		SET status = 'failed',
-		    error = ?
+		SET status = 'completed',
+		    result = ?,
+		    error = NULL,
+		    worker_id = NULL,
+		    lease_until = NULL
 		WHERE id = ?
 		  AND status = 'running'
 		  AND worker_id = ?
-	`, reason, id, workerID)
+		  AND fencing_token = ?
+		  AND lease_until > ?
+	`, string(result), id, workerID, fencingToken, now)
 
 	if err != nil {
 		return err
@@ -300,7 +371,44 @@ func (s *SQLiteStore) Fail(
 	if err != nil {
 		return err
 	}
+	if affected != 1 {
+		return ErrOwnershipLost
+	}
 
+	return nil
+}
+
+// Fail marks a job failed only if ownership is still valid.
+func (s *SQLiteStore) Fail(
+	ctx context.Context,
+	id string,
+	workerID string,
+	fencingToken int64,
+	reason string,
+) error {
+	now := time.Now().UnixMilli()
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'failed',
+		    error = ?,
+		    worker_id = NULL,
+		    lease_until = NULL
+		WHERE id = ?
+		  AND status = 'running'
+		  AND worker_id = ?
+		  AND fencing_token = ?
+		  AND lease_until > ?
+	`, reason, id, workerID, fencingToken, now)
+
+	if err != nil {
+		return err
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if affected != 1 {
 		return ErrOwnershipLost
 	}

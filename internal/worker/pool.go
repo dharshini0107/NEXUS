@@ -1,4 +1,3 @@
-
 package worker
 
 import (
@@ -10,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dharshini0107/nexus/internal/jobs"
 	"github.com/dharshini0107/nexus/internal/storage"
 )
 
@@ -19,23 +19,28 @@ type Handler func(
 ) (json.RawMessage, error)
 
 type Pool struct {
-	store        storage.JobStore
-	handlers     map[string]Handler
-	concurrency  int
-	pollInterval time.Duration
-	jobTimeout   time.Duration
+	store             storage.JobStore
+	handlers          map[string]Handler
+	concurrency       int
+	pollInterval      time.Duration
+	jobTimeout        time.Duration
+	leaseDuration     time.Duration
+	heartbeatInterval time.Duration
 }
 
-func NewPool(
-	store storage.JobStore,
-	concurrency int,
-) *Pool {
+func NewPool(store storage.JobStore, concurrency int) *Pool {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
 	return &Pool{
-		store:        store,
-		handlers:     make(map[string]Handler),
-		concurrency:  concurrency,
-		pollInterval: 500 * time.Millisecond,
-		jobTimeout:   30 * time.Second,
+		store:             store,
+		handlers:          make(map[string]Handler),
+		concurrency:       concurrency,
+		pollInterval:      500 * time.Millisecond,
+		jobTimeout:        30 * time.Second,
+		leaseDuration:     30 * time.Second,
+		heartbeatInterval: 10 * time.Second,
 	}
 }
 
@@ -66,7 +71,11 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 			return
 		}
 
-		job, err := p.store.ClaimNext(ctx, workerID)
+		job, err := p.store.ClaimNext(
+			ctx,
+			workerID,
+			p.leaseDuration,
+		)
 
 		if errors.Is(err, storage.ErrNoJobs) {
 			select {
@@ -83,42 +92,118 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 			}
 
 			log.Printf("%s: claim failed: %v", workerID, err)
-			time.Sleep(p.pollInterval)
-			continue
-		}
 
-		handler, exists := p.handlers[job.Type]
-		if !exists {
-			err := p.store.Fail(
-				ctx, job.ID, workerID,
-				"no handler registered for job type",
-			)
-			if err != nil {
-				log.Printf("%s: failed to mark job: %v", workerID, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(p.pollInterval):
+				continue
 			}
-			continue
 		}
 
-		jobCtx, cancel := context.WithTimeout(ctx, p.jobTimeout)
+		p.execute(ctx, workerID, job)
+	}
+}
 
-		result, executionErr := handler(jobCtx, job.Payload)
-		cancel()
-
-		if executionErr != nil {
-			err := p.store.Fail(
-				ctx, job.ID, workerID, executionErr.Error(),
-			)
-			if err != nil {
-				log.Printf("%s: failed to mark job: %v", workerID, err)
-			}
-			continue
-		}
-
-		err = p.store.Complete(
-			ctx, job.ID, workerID, result,
+func (p *Pool) execute(
+	ctx context.Context,
+	workerID string,
+	job jobs.Job,
+) {
+	handler, exists := p.handlers[job.Type]
+	if !exists {
+		err := p.store.Fail(
+			ctx,
+			job.ID,
+			workerID,
+			job.FencingToken,
+			"no handler registered for job type",
 		)
 		if err != nil {
-			log.Printf("%s: failed to complete job: %v", workerID, err)
+			log.Printf("%s: failed to mark job: %v", workerID, err)
 		}
+		return
+	}
+
+	jobCtx, cancelJob := context.WithTimeout(ctx, p.jobTimeout)
+	defer cancelJob()
+
+	heartbeatCtx, stopHeartbeat := context.WithCancel(jobCtx)
+	heartbeatDone := make(chan error, 1)
+
+	go func() {
+		ticker := time.NewTicker(p.heartbeatInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-heartbeatCtx.Done():
+				heartbeatDone <- nil
+				return
+
+			case <-ticker.C:
+				err := p.store.Heartbeat(
+					heartbeatCtx,
+					job.ID,
+					workerID,
+					job.FencingToken,
+					p.leaseDuration,
+				)
+
+				if err != nil {
+					heartbeatDone <- err
+					cancelJob()
+					return
+				}
+			}
+		}
+	}()
+
+	result, executionErr := handler(jobCtx, job.Payload)
+
+	stopHeartbeat()
+	heartbeatErr := <-heartbeatDone
+
+	if heartbeatErr != nil {
+		log.Printf(
+			"%s: heartbeat failed for job %s: %v",
+			workerID,
+			job.ID,
+			heartbeatErr,
+		)
+		return
+	}
+
+	if executionErr != nil {
+		if ctx.Err() != nil {
+			return
+		}
+
+		err := p.store.Fail(
+			ctx,
+			job.ID,
+			workerID,
+			job.FencingToken,
+			executionErr.Error(),
+		)
+		if err != nil {
+			log.Printf("%s: failed to mark job: %v", workerID, err)
+		}
+		return
+	}
+
+	if jobCtx.Err() != nil {
+		return
+	}
+
+	err := p.store.Complete(
+		ctx,
+		job.ID,
+		workerID,
+		job.FencingToken,
+		result,
+	)
+	if err != nil {
+		log.Printf("%s: failed to complete job: %v", workerID, err)
 	}
 }

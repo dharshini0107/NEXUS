@@ -1,16 +1,16 @@
-
 package storage
 
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/dharshini0107/nexus/internal/jobs"
 )
 
 var (
-	ErrNotFound     = errors.New("job not found")
-	ErrNoJobs       = errors.New("no queued jobs available")
+	ErrNotFound      = errors.New("job not found")
+	ErrNoJobs        = errors.New("no queued jobs available")
 	ErrOwnershipLost = errors.New("job ownership lost")
 )
 
@@ -18,12 +18,25 @@ type JobStore interface {
 	Create(ctx context.Context, job jobs.Job) error
 	Get(ctx context.Context, id string) (jobs.Job, error)
 
-	ClaimNext(ctx context.Context, workerID string) (jobs.Job, error)
+	ClaimNext(
+		ctx context.Context,
+		workerID string,
+		leaseDuration time.Duration,
+	) (jobs.Job, error)
+
+	Heartbeat(
+		ctx context.Context,
+		id string,
+		workerID string,
+		fencingToken int64,
+		leaseDuration time.Duration,
+	) error
 
 	Complete(
 		ctx context.Context,
 		id string,
 		workerID string,
+		fencingToken int64,
 		result []byte,
 	) error
 
@@ -31,6 +44,7 @@ type JobStore interface {
 		ctx context.Context,
 		id string,
 		workerID string,
+		fencingToken int64,
 		reason string,
 	) error
 }
