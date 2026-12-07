@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/dharshini0107/nexus/internal/jobs"
 	"github.com/dharshini0107/nexus/internal/storage"
+	"github.com/dharshini0107/nexus/internal/worker"
 )
 
 type Server struct {
@@ -136,6 +138,39 @@ func main() {
 	server := &Server{
 		store: store,
 	}
+
+	pool := worker.NewPool(store, 3)
+
+	pool.Register("report_generation", func(
+		ctx context.Context,
+		payload json.RawMessage,
+	) (json.RawMessage, error) {
+		var request struct {
+			ReportID string `json:"report_id"`
+			Format   string `json:"format"`
+		}
+
+		if err := json.Unmarshal(payload, &request); err != nil {
+			return nil, err
+		}
+
+		if request.ReportID == "" || request.Format == "" {
+			return nil, errors.New("report_id and format are required")
+		}
+
+		result := map[string]any{
+			"report_id": request.ReportID,
+			"format":    request.Format,
+			"message":   "Report generation completed",
+		}
+
+		return json.Marshal(result)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go pool.Run(ctx)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", server.health)

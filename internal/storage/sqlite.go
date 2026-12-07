@@ -4,6 +4,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -38,7 +39,9 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			payload TEXT NOT NULL,
 			status TEXT NOT NULL,
 			created_at TEXT NOT NULL,
-			worker_id TEXT
+			worker_id TEXT,
+			result TEXT,
+			error TEXT
 		);
 	`)
 	if err != nil {
@@ -46,44 +49,65 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		return nil, err
 	}
 
-	// Add worker_id to databases created by the earlier version.
-	if err := ensureWorkerColumn(db); err != nil {
-		db.Close()
-		return nil, err
+	// Ensure all required columns exist.
+	for _, column := range []struct {
+		name       string
+		definition string
+	}{
+		{"worker_id", "TEXT"},
+		{"result", "TEXT"},
+		{"error", "TEXT"},
+	} {
+		if err := ensureColumn(db, column.name, column.definition); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 
 	return &SQLiteStore{db: db}, nil
 }
 
-func ensureWorkerColumn(db *sql.DB) error {
+// ensureColumn adds a column if it does not already exist.
+func ensureColumn(db *sql.DB, name, definition string) error {
 	rows, err := db.Query(`PRAGMA table_info(jobs)`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+
+	found := false
 
 	for rows.Next() {
 		var cid, notNull, pk int
-		var name, columnType string
+		var columnName, columnType string
 		var defaultValue sql.NullString
 
 		if err := rows.Scan(
-			&cid, &name, &columnType,
+			&cid, &columnName, &columnType,
 			&notNull, &defaultValue, &pk,
 		); err != nil {
+			rows.Close()
 			return err
 		}
 
-		if name == "worker_id" {
-			return rows.Err()
+		if columnName == name {
+			found = true
 		}
 	}
 
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return err
 	}
 
-	_, err = db.Exec(`ALTER TABLE jobs ADD COLUMN worker_id TEXT`)
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	if found {
+		return nil
+	}
+
+	_, err = db.Exec(`ALTER TABLE jobs ADD COLUMN ` + name + ` ` + definition)
 	return err
 }
 
@@ -105,9 +129,10 @@ func (s *SQLiteStore) Create(ctx context.Context, job jobs.Job) error {
 func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	var job jobs.Job
 	var payload, createdAt string
+	var result, failure sql.NullString
 
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, type, payload, status, created_at
+		SELECT id, type, payload, status, created_at, result, error
 		FROM jobs
 		WHERE id = ?
 	`, id).Scan(
@@ -116,6 +141,8 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		&payload,
 		&job.Status,
 		&createdAt,
+		&result,
+		&failure,
 	)
 
 	if errors.Is(err, sql.ErrNoRows) {
@@ -126,6 +153,14 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	}
 
 	job.Payload = []byte(payload)
+
+	if result.Valid {
+		job.Result = []byte(result.String)
+	}
+
+	if failure.Valid {
+		job.Error = failure.String
+	}
 
 	job.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
@@ -202,6 +237,75 @@ func (s *SQLiteStore) ClaimNext(
 	}
 
 	return job, nil
+}
+
+// Complete marks a running job as completed.
+func (s *SQLiteStore) Complete(
+	ctx context.Context,
+	id string,
+	workerID string,
+	result []byte,
+) error {
+	if !json.Valid(result) {
+		return errors.New("result must be valid JSON")
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'completed',
+		    result = ?,
+		    error = NULL
+		WHERE id = ?
+		  AND status = 'running'
+		  AND worker_id = ?
+	`, string(result), id, workerID)
+
+	if err != nil {
+		return err
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if affected != 1 {
+		return ErrOwnershipLost
+	}
+
+	return nil
+}
+
+// Fail marks a running job as failed.
+func (s *SQLiteStore) Fail(
+	ctx context.Context,
+	id string,
+	workerID string,
+	reason string,
+) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'failed',
+		    error = ?
+		WHERE id = ?
+		  AND status = 'running'
+		  AND worker_id = ?
+	`, reason, id, workerID)
+
+	if err != nil {
+		return err
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if affected != 1 {
+		return ErrOwnershipLost
+	}
+
+	return nil
 }
 
 func (s *SQLiteStore) Close() error {

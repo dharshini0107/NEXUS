@@ -10,5 +10,7 @@ type Job struct {
 	Type      string          `json:"type"`
 	Payload   json.RawMessage `json:"payload"`
 	Status    string          `json:"status"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     string          `json:"error,omitempty"`
 	CreatedAt time.Time       `json:"created_at"`
 }
