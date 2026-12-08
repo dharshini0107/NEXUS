@@ -16,6 +16,15 @@ var (
 	ErrNotRetryable   = errors.New("job is not eligible for retry")
 )
 
+type QueueStats struct {
+	Queued                  int64
+	Running                 int64
+	Completed               int64
+	Dead                    int64
+	Cancelled               int64
+	OldestQueuedWaitSeconds float64
+}
+
 type JobStore interface {
 	Create(ctx context.Context, job jobs.Job) error
 	Get(ctx context.Context, id string) (jobs.Job, error)
@@ -26,4 +35,5 @@ type JobStore interface {
 	ListDead(ctx context.Context, limit int) ([]jobs.Job, error)
 	RetryDead(ctx context.Context, id string) error
 	Cancel(ctx context.Context, id string) error
+	QueueStats(ctx context.Context) (QueueStats, error)
 }

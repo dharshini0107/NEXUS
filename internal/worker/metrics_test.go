@@ -2,8 +2,11 @@ package worker
 
 import (
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/dharshini0107/nexus/internal/storage"
 )
 
 func TestMetricsSnapshot(t *testing.T) {
@@ -39,7 +42,15 @@ func TestMetricsSnapshot(t *testing.T) {
 }
 
 func TestMetricsHandler(t *testing.T) {
-	pool := &Pool{}
+	store, err := storage.OpenSQLite(
+		filepath.Join(t.TempDir(), "metrics.db"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	pool := NewPool(store, 3)
 	pool.metrics.jobsClaimed.Store(7)
 	pool.metrics.jobsCompleted.Store(5)
 
@@ -60,6 +71,12 @@ func TestMetricsHandler(t *testing.T) {
 		"nexus_active_workers 0",
 		"nexus_active_jobs 0",
 		"nexus_job_execution_duration_seconds_count 0",
+		"nexus_queue_jobs 0",
+		"nexus_running_jobs 0",
+		"nexus_completed_jobs 0",
+		"nexus_dead_jobs 0",
+		"nexus_cancelled_jobs 0",
+		"nexus_oldest_queued_wait_seconds 0.000",
 	}
 
 	for _, value := range expected {

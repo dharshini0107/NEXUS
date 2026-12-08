@@ -590,6 +590,46 @@ func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
 	return ErrNotRetryable
 }
 
+func (s *SQLiteStore) QueueStats(ctx context.Context) (QueueStats, error) {
+	now := time.Now().UTC().UnixMilli()
+
+	var stats QueueStats
+	var oldestQueued sql.NullInt64
+
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0),
+			MIN(CASE
+				WHEN status = 'queued' AND scheduled_at <= ?
+				THEN scheduled_at
+			END)
+		FROM jobs
+	`, now).Scan(
+		&stats.Queued,
+		&stats.Running,
+		&stats.Completed,
+		&stats.Dead,
+		&stats.Cancelled,
+		&oldestQueued,
+	)
+	if err != nil {
+		return QueueStats{}, err
+	}
+
+	if oldestQueued.Valid {
+		waitMillis := now - oldestQueued.Int64
+		if waitMillis > 0 {
+			stats.OldestQueuedWaitSeconds = float64(waitMillis) / 1000
+		}
+	}
+
+	return stats, nil
+}
+
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }

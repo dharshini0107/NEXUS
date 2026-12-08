@@ -55,6 +55,13 @@ func (p *Pool) MetricsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m := p.Metrics()
 
+		queue, err := p.store.QueueStats(r.Context())
+		if err != nil {
+			http.Error(w, "could not retrieve queue metrics",
+				http.StatusServiceUnavailable)
+			return
+		}
+
 		w.Header().Set(
 			"Content-Type",
 			"text/plain; version=0.0.4; charset=utf-8",
@@ -132,6 +139,41 @@ func (p *Pool) MetricsHandler() http.Handler {
 			w,
 			"nexus_job_execution_duration_seconds_count %d\n",
 			m.ExecutionCount,
+		)
+
+		// Queue metrics
+		writeGauge(
+			"nexus_queue_jobs",
+			"Total number of queued jobs, including scheduled jobs.",
+			queue.Queued,
+		)
+		writeGauge(
+			"nexus_running_jobs",
+			"Number of jobs currently marked running in storage.",
+			queue.Running,
+		)
+		writeGauge(
+			"nexus_completed_jobs",
+			"Total number of completed jobs currently in storage.",
+			queue.Completed,
+		)
+		writeGauge(
+			"nexus_dead_jobs",
+			"Total number of dead-lettered jobs currently in storage.",
+			queue.Dead,
+		)
+		writeGauge(
+			"nexus_cancelled_jobs",
+			"Total number of cancelled jobs currently in storage.",
+			queue.Cancelled,
+		)
+
+		fmt.Fprintln(w, "# HELP nexus_oldest_queued_wait_seconds Age in seconds of the oldest due queued job.")
+		fmt.Fprintln(w, "# TYPE nexus_oldest_queued_wait_seconds gauge")
+		fmt.Fprintf(
+			w,
+			"nexus_oldest_queued_wait_seconds %.3f\n",
+			queue.OldestQueuedWaitSeconds,
 		)
 	})
 }
