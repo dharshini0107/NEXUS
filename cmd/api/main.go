@@ -256,6 +256,7 @@ func run() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", server.health)
+	mux.Handle("GET /metrics", pool.MetricsHandler())
 	mux.HandleFunc("POST /v1/jobs", server.createJob)
 	mux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
 	mux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)

@@ -26,6 +26,7 @@ type Pool struct {
 	jobTimeout        time.Duration
 	leaseDuration     time.Duration
 	heartbeatInterval time.Duration
+	metrics           metrics
 }
 
 func NewPool(store storage.JobStore, concurrency int) *Pool {
@@ -53,7 +54,6 @@ func (p *Pool) Run(ctx context.Context) {
 
 	for i := 0; i < p.concurrency; i++ {
 		wg.Add(1)
-
 		workerID := fmt.Sprintf("worker-%d", i+1)
 
 		go func() {
@@ -66,6 +66,9 @@ func (p *Pool) Run(ctx context.Context) {
 }
 
 func (p *Pool) work(ctx context.Context, workerID string) {
+	p.metrics.activeWorkers.Add(1)
+	defer p.metrics.activeWorkers.Add(-1)
+
 	for {
 		if ctx.Err() != nil {
 			return
@@ -91,6 +94,7 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 				return
 			}
 
+			p.metrics.claimErrors.Add(1)
 			log.Printf("%s: claim failed: %v", workerID, err)
 
 			select {
@@ -101,6 +105,7 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 			}
 		}
 
+		p.metrics.jobsClaimed.Add(1)
 		p.execute(ctx, workerID, job)
 	}
 }
@@ -110,8 +115,13 @@ func (p *Pool) execute(
 	workerID string,
 	job jobs.Job,
 ) {
+	p.metrics.activeJobs.Add(1)
+	defer p.metrics.activeJobs.Add(-1)
+
 	handler, exists := p.handlers[job.Type]
 	if !exists {
+		p.metrics.handlerErrors.Add(1)
+
 		err := p.store.Fail(
 			ctx,
 			job.ID,
@@ -119,8 +129,12 @@ func (p *Pool) execute(
 			job.FencingToken,
 			"no handler registered for job type",
 		)
+
 		if err != nil {
+			p.metrics.storageUpdateErrors.Add(1)
 			log.Printf("%s: failed to mark job: %v", workerID, err)
+		} else {
+			p.metrics.failuresRecorded.Add(1)
 		}
 		return
 	}
@@ -159,12 +173,17 @@ func (p *Pool) execute(
 		}
 	}()
 
+	startedAt := time.Now()
 	result, executionErr := handler(jobCtx, job.Payload)
+
+	p.metrics.executionDurationNS.Add(time.Since(startedAt).Nanoseconds())
+	p.metrics.executionCount.Add(1)
 
 	stopHeartbeat()
 	heartbeatErr := <-heartbeatDone
 
 	if heartbeatErr != nil {
+		p.metrics.heartbeatErrors.Add(1)
 		log.Printf(
 			"%s: heartbeat failed for job %s: %v",
 			workerID,
@@ -175,6 +194,8 @@ func (p *Pool) execute(
 	}
 
 	if executionErr != nil {
+		p.metrics.handlerErrors.Add(1)
+
 		if ctx.Err() != nil {
 			return
 		}
@@ -186,8 +207,12 @@ func (p *Pool) execute(
 			job.FencingToken,
 			executionErr.Error(),
 		)
+
 		if err != nil {
+			p.metrics.storageUpdateErrors.Add(1)
 			log.Printf("%s: failed to mark job: %v", workerID, err)
+		} else {
+			p.metrics.failuresRecorded.Add(1)
 		}
 		return
 	}
@@ -203,7 +228,12 @@ func (p *Pool) execute(
 		job.FencingToken,
 		result,
 	)
+
 	if err != nil {
+		p.metrics.storageUpdateErrors.Add(1)
 		log.Printf("%s: failed to complete job: %v", workerID, err)
+		return
 	}
+
+	p.metrics.jobsCompleted.Add(1)
 }
