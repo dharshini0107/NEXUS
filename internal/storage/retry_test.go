@@ -90,8 +90,8 @@ func TestJobFailsAfterMaxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "failed" {
-		t.Fatalf("expected failed, got %s", got.Status)
+	if got.Status != "dead" {
+		t.Fatalf("expected dead, got %s", got.Status)
 	}
 
 	_, err = store.ClaimNext(ctx, "worker-2", 5*time.Second)

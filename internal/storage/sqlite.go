@@ -242,7 +242,7 @@ func (s *SQLiteStore) ClaimNext(
 
 	_, err = tx.ExecContext(ctx, `
     UPDATE jobs
-    SET status = 'failed',
+    SET status = 'dead',
         error = COALESCE(error, 'lease expired; maximum attempts reached'),
         worker_id = NULL,
         lease_until = NULL
@@ -438,7 +438,7 @@ func (s *SQLiteStore) Fail(
 		UPDATE jobs
 		SET status = CASE
 		        WHEN attempt < max_attempts THEN 'queued'
-		        ELSE 'failed'
+		        ELSE 'dead'
 		    END,
 		    error = ?,
 		    worker_id = NULL,
@@ -467,6 +467,62 @@ func (s *SQLiteStore) Fail(
 		return ErrOwnershipLost
 	}
 
+	return nil
+}
+
+func (s *SQLiteStore) ListDead(ctx context.Context, limit int) ([]jobs.Job, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM jobs
+		WHERE status = 'dead'
+		ORDER BY created_at DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []jobs.Job
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		job, err := s.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, job)
+	}
+	return result, rows.Err()
+}
+
+func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'queued',
+		    attempt = 0,
+		    error = NULL,
+		    worker_id = NULL,
+		    lease_until = NULL,
+		    scheduled_at = ?
+		WHERE id = ? AND status = 'dead'
+	`, time.Now().UnixMilli(), id)
+	if err != nil {
+		return err
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
 	return nil
 }
 

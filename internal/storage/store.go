@@ -17,34 +17,10 @@ var (
 type JobStore interface {
 	Create(ctx context.Context, job jobs.Job) error
 	Get(ctx context.Context, id string) (jobs.Job, error)
-
-	ClaimNext(
-		ctx context.Context,
-		workerID string,
-		leaseDuration time.Duration,
-	) (jobs.Job, error)
-
-	Heartbeat(
-		ctx context.Context,
-		id string,
-		workerID string,
-		fencingToken int64,
-		leaseDuration time.Duration,
-	) error
-
-	Complete(
-		ctx context.Context,
-		id string,
-		workerID string,
-		fencingToken int64,
-		result []byte,
-	) error
-
-	Fail(
-		ctx context.Context,
-		id string,
-		workerID string,
-		fencingToken int64,
-		reason string,
-	) error
+	ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (jobs.Job, error)
+	Heartbeat(ctx context.Context, id, workerID string, fencingToken int64, leaseDuration time.Duration) error
+	Complete(ctx context.Context, id, workerID string, fencingToken int64, result []byte) error
+	Fail(ctx context.Context, id, workerID string, fencingToken int64, reason string) error
+	ListDead(ctx context.Context, limit int) ([]jobs.Job, error)
+	RetryDead(ctx context.Context, id string) error
 }

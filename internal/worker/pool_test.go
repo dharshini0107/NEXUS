@@ -52,11 +52,12 @@ func TestWorkerMarksFailedJob(t *testing.T) {
 	store := newTestStore(t)
 
 	job := jobs.Job{
-		ID:        "failure-001",
-		Type:      "test",
-		Payload:   json.RawMessage(`{}`),
-		Status:    "queued",
-		CreatedAt: time.Now().UTC(),
+		ID:          "failure-001",
+		Type:        "test",
+		Payload:     json.RawMessage(`{}`),
+		Status:      "queued",
+		CreatedAt:   time.Now().UTC(),
+		MaxAttempts: 1,
 	}
 
 	if err := store.Create(context.Background(), job); err != nil {
@@ -77,7 +78,7 @@ func TestWorkerMarksFailedJob(t *testing.T) {
 
 	go pool.Run(ctx)
 
-	got := waitForStatus(t, store, job.ID, "failed")
+	got := waitForStatus(t, store, job.ID, "dead")
 
 	if got.Error != "simulated execution failure" {
 		t.Fatalf("unexpected error: %s", got.Error)

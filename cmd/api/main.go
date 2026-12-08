@@ -124,6 +124,33 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+func (s *Server) listDeadJobs(w http.ResponseWriter, r *http.Request) {
+	jobs, err := s.store.ListDead(r.Context(), 50)
+	if err != nil {
+		http.Error(w, "could not list dead jobs", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, jobs)
+}
+
+func (s *Server) retryDeadJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	if err := s.store.RetryDead(r.Context(), id); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			http.Error(w, "dead job not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "could not retry job", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"message": "job queued for manual retry",
+		"id":      id,
+	})
+}
+
 func main() {
 	if err := os.MkdirAll("data", 0755); err != nil {
 		log.Fatal(err)
@@ -176,6 +203,8 @@ func main() {
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.HandleFunc("POST /v1/jobs", server.createJob)
 	mux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
+	mux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
+	mux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
 
 	log.Println("NEXUS API listening on http://localhost:8080")
 
