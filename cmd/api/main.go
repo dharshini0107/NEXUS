@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -92,7 +92,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.Create(r.Context(), job); err != nil {
-		log.Printf("failed to persist job: %v", err)
+		slog.Error("failed to persist job", "error", err)
 		http.Error(w, "could not create job",
 			http.StatusInternalServerError)
 		return
@@ -112,7 +112,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		log.Printf("failed to retrieve job: %v", err)
+		slog.Error("failed to retrieve job", "job_id", id, "error", err)
 		http.Error(w, "could not retrieve job",
 			http.StatusInternalServerError)
 		return
@@ -140,9 +140,11 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func (s *Server) listDeadJobs(w http.ResponseWriter, r *http.Request) {
 	jobs, err := s.store.ListDead(r.Context(), 50)
 	if err != nil {
-		http.Error(w, "could not list dead jobs", http.StatusInternalServerError)
+		http.Error(w, "could not list dead jobs",
+			http.StatusInternalServerError)
 		return
 	}
+
 	writeJSON(w, http.StatusOK, jobs)
 }
 
@@ -163,7 +165,7 @@ func (s *Server) retryDeadJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		log.Printf("failed to retry job %s: %v", id, err)
+		slog.Error("failed to retry job", "job_id", id, "error", err)
 		http.Error(w, "could not retry job",
 			http.StatusInternalServerError)
 		return
@@ -192,7 +194,7 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		log.Printf("failed to cancel job %s: %v", id, err)
+		slog.Error("failed to cancel job", "job_id", id, "error", err)
 		http.Error(w, "could not cancel job",
 			http.StatusInternalServerError)
 		return
@@ -207,11 +209,18 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("application stopped with an error", "error", err)
+		os.Exit(1)
 	}
 }
 
 func run() error {
+	// Configure structured JSON logging.
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
 	if err := os.MkdirAll("data", 0755); err != nil {
 		return err
 	}
@@ -289,14 +298,17 @@ func run() error {
 	serverErr := make(chan error, 1)
 
 	go func() {
-		log.Println("NEXUS API listening on http://localhost:8080")
+		slog.Info(
+			"API server starting",
+			"address", ":8080",
+		)
 		serverErr <- httpServer.ListenAndServe()
 	}()
 
 	select {
 	case err := <-serverErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("HTTP server failed: %v", err)
+			slog.Error("HTTP server failed", "error", err)
 		} else {
 			err = nil
 		}
@@ -311,7 +323,7 @@ func run() error {
 		}
 
 	case <-signalCtx.Done():
-		log.Println("Shutdown signal received")
+		slog.Info("shutdown signal received")
 
 		// First, allow active HTTP requests to finish.
 		shutdownCtx, cancel := context.WithTimeout(
@@ -323,22 +335,22 @@ func run() error {
 		cancel()
 
 		if err != nil {
-			log.Printf("HTTP graceful shutdown failed: %v", err)
+			slog.Error("HTTP graceful shutdown failed", "error", err)
 			_ = httpServer.Close()
 		}
 
 		// Then stop the worker pool.
-		log.Println("Stopping workers...")
+		slog.Info("stopping workers")
 		stopWorkers()
 
 		select {
 		case <-workerDone:
-			log.Println("All workers stopped")
+			slog.Info("all workers stopped")
 		case <-time.After(10 * time.Second):
-			log.Println("Worker shutdown timed out")
+			slog.Error("worker shutdown timed out")
 		}
 
-		log.Println("NEXUS shutdown complete")
+		slog.Info("NEXUS shutdown complete")
 		return nil
 	}
 }
