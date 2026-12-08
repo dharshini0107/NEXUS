@@ -149,12 +149,23 @@ func (s *Server) listDeadJobs(w http.ResponseWriter, r *http.Request) {
 func (s *Server) retryDeadJob(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
-	if err := s.store.RetryDead(r.Context(), id); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			http.Error(w, "dead job not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "could not retry job", http.StatusInternalServerError)
+	err := s.store.RetryDead(r.Context(), id)
+
+	if errors.Is(err, storage.ErrNotFound) {
+		http.Error(w, "job not found", http.StatusNotFound)
+		return
+	}
+
+	if errors.Is(err, storage.ErrNotRetryable) {
+		http.Error(w, "job is not eligible for retry",
+			http.StatusConflict)
+		return
+	}
+
+	if err != nil {
+		log.Printf("failed to retry job %s: %v", id, err)
+		http.Error(w, "could not retry job",
+			http.StatusInternalServerError)
 		return
 	}
 

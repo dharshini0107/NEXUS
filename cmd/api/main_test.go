@@ -154,3 +154,137 @@ func TestCancelJobAPI(t *testing.T) {
 		t.Fatalf("expected cancelled, got %s", saved.Status)
 	}
 }
+
+func createDeadTestJob(t *testing.T, server *Server, id string) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	job := jobs.Job{
+		ID:          id,
+		Type:        "report_generation",
+		Payload:     []byte(`{}`),
+		Status:      "queued",
+		MaxAttempts: 1,
+		ScheduledAt: time.Now().UTC(),
+	}
+
+	if err := server.store.Create(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := server.store.ClaimNext(
+		ctx, "test-worker", 30*time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := server.store.Fail(
+		ctx, claimed.ID, "test-worker",
+		claimed.FencingToken, "simulated failure",
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListDeadJobsAPI(t *testing.T) {
+	server := newTestServer(t)
+	createDeadTestJob(t, server, "dead-api-test")
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/jobs/dead", nil)
+	rec := httptest.NewRecorder()
+
+	server.listDeadJobs(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var result []jobs.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(result) != 1 || result[0].ID != "dead-api-test" {
+		t.Fatalf("unexpected dead jobs: %+v", result)
+	}
+}
+
+func TestRetryDeadJobAPI(t *testing.T) {
+	server := newTestServer(t)
+	createDeadTestJob(t, server, "retry-api-test")
+
+	req := httptest.NewRequest(
+		http.MethodPost, "/v1/jobs/retry-api-test/retry", nil,
+	)
+	req.SetPathValue("id", "retry-api-test")
+
+	rec := httptest.NewRecorder()
+	server.retryDeadJob(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	saved, err := server.store.Get(context.Background(), "retry-api-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if saved.Status != "queued" {
+		t.Fatalf("expected queued, got %s", saved.Status)
+	}
+
+	if saved.Attempt != 0 {
+		t.Fatalf("expected attempt 0, got %d", saved.Attempt)
+	}
+
+	if saved.Error != "" {
+		t.Fatalf("expected cleared error, got %q", saved.Error)
+	}
+}
+
+func TestRetryQueuedJobReturnsConflict(t *testing.T) {
+	server := newTestServer(t)
+
+	job := jobs.Job{
+		ID:          "queued-retry-test",
+		Type:        "report_generation",
+		Payload:     []byte(`{}`),
+		Status:      "queued",
+		ScheduledAt: time.Now().UTC(),
+	}
+
+	if err := server.store.Create(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(
+		http.MethodPost, "/v1/jobs/queued-retry-test/retry", nil,
+	)
+	req.SetPathValue("id", job.ID)
+
+	rec := httptest.NewRecorder()
+	server.retryDeadJob(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRetryMissingJobReturnsNotFound(t *testing.T) {
+	server := newTestServer(t)
+
+	req := httptest.NewRequest(
+		http.MethodPost, "/v1/jobs/missing-job/retry", nil,
+	)
+	req.SetPathValue("id", "missing-job")
+
+	rec := httptest.NewRecorder()
+	server.retryDeadJob(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

@@ -13,6 +13,7 @@ var (
 	ErrNoJobs         = errors.New("no queued jobs available")
 	ErrOwnershipLost  = errors.New("job ownership lost")
 	ErrNotCancellable = errors.New("job cannot be cancelled")
+	ErrNotRetryable   = errors.New("job is not eligible for retry")
 )
 
 type JobStore interface {

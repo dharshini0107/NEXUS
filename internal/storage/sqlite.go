@@ -556,15 +556,16 @@ func (s *SQLiteStore) ListDead(ctx context.Context, limit int) ([]jobs.Job, erro
 
 func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE jobs
-		SET status = 'queued',
-		    attempt = 0,
-		    error = NULL,
-		    worker_id = NULL,
-		    lease_until = NULL,
-		    scheduled_at = ?
-		WHERE id = ? AND status = 'dead'
-	`, time.Now().UTC().UnixMilli(), id)
+        UPDATE jobs
+        SET status = 'queued',
+            attempt = 0,
+            error = NULL,
+            worker_id = NULL,
+            lease_until = NULL,
+            scheduled_at = ?
+        WHERE id = ? AND status = 'dead'
+    `, time.Now().UTC().UnixMilli(), id)
+
 	if err != nil {
 		return err
 	}
@@ -586,7 +587,7 @@ func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
 		return err
 	}
 
-	return ErrNotFound
+	return ErrNotRetryable
 }
 
 func (s *SQLiteStore) Close() error {
