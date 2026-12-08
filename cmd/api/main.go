@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/dharshini0107/nexus/internal/jobs"
@@ -193,13 +195,19 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	if err := os.MkdirAll("data", 0755); err != nil {
+	if err := run(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func run() error {
+	if err := os.MkdirAll("data", 0755); err != nil {
+		return err
 	}
 
 	store, err := storage.OpenSQLite("data/nexus.db")
 	if err != nil {
-		log.Fatal("database initialization failed: ", err)
+		return err
 	}
 	defer store.Close()
 
@@ -235,11 +243,6 @@ func main() {
 		return json.Marshal(result)
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go pool.Run(ctx)
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.HandleFunc("POST /v1/jobs", server.createJob)
@@ -248,9 +251,82 @@ func main() {
 	mux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
 	mux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
 
-	log.Println("NEXUS API listening on http://localhost:8080")
+	httpServer := &http.Server{
+		Addr:              ":8080",
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 
-	if err := http.ListenAndServe(":8080", mux); err != nil {
-		log.Fatal(err)
+	// Start workers and track their completion.
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+	workerDone := make(chan struct{})
+
+	go func() {
+		defer close(workerDone)
+		pool.Run(workerCtx)
+	}()
+
+	// Listen for operating-system shutdown signals.
+	signalCtx, stopSignals := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stopSignals()
+
+	serverErr := make(chan error, 1)
+
+	go func() {
+		log.Println("NEXUS API listening on http://localhost:8080")
+		serverErr <- httpServer.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("HTTP server failed: %v", err)
+		} else {
+			err = nil
+		}
+
+		stopWorkers()
+
+		select {
+		case <-workerDone:
+			return err
+		case <-time.After(10 * time.Second):
+			return errors.New("worker shutdown timed out")
+		}
+
+	case <-signalCtx.Done():
+		log.Println("Shutdown signal received")
+
+		// First, allow active HTTP requests to finish.
+		shutdownCtx, cancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+
+		err := httpServer.Shutdown(shutdownCtx)
+		cancel()
+
+		if err != nil {
+			log.Printf("HTTP graceful shutdown failed: %v", err)
+			_ = httpServer.Close()
+		}
+
+		// Then stop the worker pool.
+		log.Println("Stopping workers...")
+		stopWorkers()
+
+		select {
+		case <-workerDone:
+			log.Println("All workers stopped")
+		case <-time.After(10 * time.Second):
+			log.Println("Worker shutdown timed out")
+		}
+
+		log.Println("NEXUS shutdown complete")
+		return nil
 	}
 }
