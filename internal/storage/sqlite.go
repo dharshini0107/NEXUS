@@ -41,8 +41,11 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			worker_id TEXT,
 			result TEXT,
 			error TEXT,
-            lease_until INTEGER,
-            fencing_token INTEGER NOT NULL DEFAULT 0
+			lease_until INTEGER,
+			fencing_token INTEGER NOT NULL DEFAULT 0,
+			attempt INTEGER NOT NULL DEFAULT 0,
+			max_attempts INTEGER NOT NULL DEFAULT 3,
+			scheduled_at INTEGER NOT NULL DEFAULT 0
 		);
 	`)
 	if err != nil {
@@ -60,6 +63,9 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		{"error", "TEXT"},
 		{"lease_until", "INTEGER"},
 		{"fencing_token", "INTEGER NOT NULL DEFAULT 0"},
+		{"attempt", "INTEGER NOT NULL DEFAULT 0"},
+		{"max_attempts", "INTEGER NOT NULL DEFAULT 3"},
+		{"scheduled_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, column.name, column.definition); err != nil {
 			db.Close()
@@ -115,15 +121,33 @@ func ensureColumn(db *sql.DB, name, definition string) error {
 }
 
 func (s *SQLiteStore) Create(ctx context.Context, job jobs.Job) error {
+	now := time.Now()
+
+	if job.MaxAttempts <= 0 {
+		job.MaxAttempts = 3
+	}
+	if job.ScheduledAt.IsZero() {
+		job.ScheduledAt = now
+	}
+	if job.CreatedAt.IsZero() {
+		job.CreatedAt = now
+	}
+
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO jobs (id, type, payload, status, created_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO jobs (
+			id, type, payload, status, created_at,
+			attempt, max_attempts, scheduled_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		job.ID,
 		job.Type,
 		string(job.Payload),
 		job.Status,
 		job.CreatedAt.UTC().Format(time.RFC3339Nano),
+		job.Attempt,
+		job.MaxAttempts,
+		job.ScheduledAt.UnixMilli(),
 	)
 
 	return err
@@ -135,11 +159,13 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	var result, failure sql.NullString
 	var workerID sql.NullString
 	var leaseUntil sql.NullInt64
+	var scheduledAt int64
 
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
 			id, type, payload, status, created_at,
-			result, error, worker_id, lease_until, fencing_token
+			result, error, worker_id, lease_until, fencing_token,
+			attempt, max_attempts, scheduled_at
 		FROM jobs
 		WHERE id = ?
 	`, id).Scan(
@@ -153,7 +179,12 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		&workerID,
 		&leaseUntil,
 		&job.FencingToken,
+		&job.Attempt,
+		&job.MaxAttempts,
+		&scheduledAt,
 	)
+
+	job.ScheduledAt = time.UnixMilli(scheduledAt)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return jobs.Job{}, ErrNotFound
@@ -188,9 +219,6 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	return job, nil
 }
 
-// ClaimNext atomically claims the oldest queued job.
-
-// ClaimNext atomically claims the oldest queued or expired job.
 func (s *SQLiteStore) ClaimNext(
 	ctx context.Context,
 	workerID string,
@@ -210,29 +238,48 @@ func (s *SQLiteStore) ClaimNext(
 	defer tx.Rollback()
 
 	now := time.Now().UnixMilli()
-	leaseUntil := time.Now().Add(leaseDuration).UnixMilli()
+	leaseUntil := now + leaseDuration.Milliseconds()
+
+	_, err = tx.ExecContext(ctx, `
+    UPDATE jobs
+    SET status = 'failed',
+        error = COALESCE(error, 'lease expired; maximum attempts reached'),
+        worker_id = NULL,
+        lease_until = NULL
+    WHERE status = 'running'
+      AND lease_until <= ?
+      AND attempt >= max_attempts
+`, now)
+	if err != nil {
+		return jobs.Job{}, err
+	}
 
 	var job jobs.Job
 	var payload, createdAt string
+	var scheduledAt int64
 
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, type, payload, status, created_at
+		SELECT id, type, payload, status, created_at,
+		       attempt, max_attempts, scheduled_at
 		FROM jobs
-		WHERE status = 'queued'
-		   OR (
-				status = 'running'
-				AND (lease_until IS NULL OR lease_until <= ?)
-		   )
-		ORDER BY created_at ASC, id ASC
+		WHERE (
+			(status = 'queued' AND scheduled_at <= ?)
+			OR
+			(status = 'running' AND (lease_until IS NULL OR lease_until <= ?))
+		)
+		AND attempt < max_attempts
+		ORDER BY scheduled_at ASC, created_at ASC, id ASC
 		LIMIT 1
-	`, now).Scan(
+	`, now, now).Scan(
 		&job.ID,
 		&job.Type,
 		&payload,
 		&job.Status,
 		&createdAt,
+		&job.Attempt,
+		&job.MaxAttempts,
+		&scheduledAt,
 	)
-
 	if errors.Is(err, sql.ErrNoRows) {
 		return jobs.Job{}, ErrNoJobs
 	}
@@ -245,16 +292,16 @@ func (s *SQLiteStore) ClaimNext(
 		SET status = 'running',
 		    worker_id = ?,
 		    lease_until = ?,
-		    fencing_token = fencing_token + 1
+		    fencing_token = fencing_token + 1,
+		    attempt = attempt + 1
 		WHERE id = ?
+		  AND attempt = ?
 		  AND (
-				status = 'queued'
-				OR (
-					status = 'running'
-					AND (lease_until IS NULL OR lease_until <= ?)
-				)
+			(status = 'queued' AND scheduled_at <= ?)
+			OR
+			(status = 'running' AND (lease_until IS NULL OR lease_until <= ?))
 		  )
-	`, workerID, leaseUntil, job.ID, now)
+	`, workerID, leaseUntil, job.ID, job.Attempt, now, now)
 
 	if err != nil {
 		return jobs.Job{}, err
@@ -269,10 +316,9 @@ func (s *SQLiteStore) ClaimNext(
 	}
 
 	err = tx.QueryRowContext(ctx, `
-		SELECT fencing_token
-		FROM jobs
-		WHERE id = ?
-	`, job.ID).Scan(&job.FencingToken)
+		SELECT fencing_token, attempt
+		FROM jobs WHERE id = ?
+	`, job.ID).Scan(&job.FencingToken, &job.Attempt)
 	if err != nil {
 		return jobs.Job{}, err
 	}
@@ -290,6 +336,7 @@ func (s *SQLiteStore) ClaimNext(
 	if err != nil {
 		return jobs.Job{}, err
 	}
+	job.ScheduledAt = time.UnixMilli(job.ScheduledAt.UnixMilli())
 
 	return job, nil
 }
@@ -378,7 +425,6 @@ func (s *SQLiteStore) Complete(
 	return nil
 }
 
-// Fail marks a job failed only if ownership is still valid.
 func (s *SQLiteStore) Fail(
 	ctx context.Context,
 	id string,
@@ -390,16 +436,24 @@ func (s *SQLiteStore) Fail(
 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
-		SET status = 'failed',
+		SET status = CASE
+		        WHEN attempt < max_attempts THEN 'queued'
+		        ELSE 'failed'
+		    END,
 		    error = ?,
 		    worker_id = NULL,
-		    lease_until = NULL
+		    lease_until = NULL,
+		    scheduled_at = CASE
+		        WHEN attempt < max_attempts
+		        THEN ? + (1000 * (1 << MIN(attempt - 1, 6)))
+		        ELSE scheduled_at
+		    END
 		WHERE id = ?
 		  AND status = 'running'
 		  AND worker_id = ?
 		  AND fencing_token = ?
 		  AND lease_until > ?
-	`, reason, id, workerID, fencingToken, now)
+	`, reason, now, id, workerID, fencingToken, now)
 
 	if err != nil {
 		return err
