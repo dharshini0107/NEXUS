@@ -9,9 +9,10 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("job not found")
-	ErrNoJobs        = errors.New("no queued jobs available")
-	ErrOwnershipLost = errors.New("job ownership lost")
+	ErrNotFound       = errors.New("job not found")
+	ErrNoJobs         = errors.New("no queued jobs available")
+	ErrOwnershipLost  = errors.New("job ownership lost")
+	ErrNotCancellable = errors.New("job cannot be cancelled")
 )
 
 type JobStore interface {
@@ -23,4 +24,5 @@ type JobStore interface {
 	Fail(ctx context.Context, id, workerID string, fencingToken int64, reason string) error
 	ListDead(ctx context.Context, limit int) ([]jobs.Job, error)
 	RetryDead(ctx context.Context, id string) error
+	Cancel(ctx context.Context, id string) error
 }

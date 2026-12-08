@@ -24,6 +24,7 @@ type Server struct {
 type CreateJobRequest struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
+	RunAt   *time.Time      `json:"run_at,omitempty"`
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -57,10 +58,19 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request must contain one JSON object",
 			http.StatusBadRequest)
 		return
-	} else if err.Error() != "EOF" {
-		http.Error(w, "request must contain one JSON object",
-			http.StatusBadRequest)
-		return
+	}
+
+	now := time.Now().UTC()
+	scheduledAt := now
+
+	if req.RunAt != nil {
+		scheduledAt = req.RunAt.UTC()
+
+		if scheduledAt.Before(now) {
+			http.Error(w, "run_at must not be in the past",
+				http.StatusBadRequest)
+			return
+		}
 	}
 
 	id, err := newID()
@@ -71,11 +81,12 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	job := jobs.Job{
-		ID:        id,
-		Type:      req.Type,
-		Payload:   req.Payload,
-		Status:    "queued",
-		CreatedAt: time.Now().UTC(),
+		ID:          id,
+		Type:        req.Type,
+		Payload:     req.Payload,
+		Status:      "queued",
+		CreatedAt:   now,
+		ScheduledAt: scheduledAt,
 	}
 
 	if err := s.store.Create(r.Context(), job); err != nil {
@@ -151,6 +162,36 @@ func (s *Server) retryDeadJob(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	err := s.store.Cancel(r.Context(), id)
+
+	if errors.Is(err, storage.ErrNotFound) {
+		http.Error(w, "job not found", http.StatusNotFound)
+		return
+	}
+
+	if errors.Is(err, storage.ErrNotCancellable) {
+		http.Error(w, "job cannot be cancelled in its current state",
+			http.StatusConflict)
+		return
+	}
+
+	if err != nil {
+		log.Printf("failed to cancel job %s: %v", id, err)
+		http.Error(w, "could not cancel job",
+			http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"id":      id,
+		"status":  "cancelled",
+		"message": "job cancelled successfully",
+	})
+}
+
 func main() {
 	if err := os.MkdirAll("data", 0755); err != nil {
 		log.Fatal(err)
@@ -205,6 +246,7 @@ func main() {
 	mux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
 	mux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
 	mux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
+	mux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
 
 	log.Println("NEXUS API listening on http://localhost:8080")
 

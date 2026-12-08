@@ -470,13 +470,47 @@ func (s *SQLiteStore) Fail(
 	return nil
 }
 
+func (s *SQLiteStore) Cancel(ctx context.Context, id string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'cancelled',
+		    worker_id = NULL,
+		    lease_until = NULL
+		WHERE id = ?
+		  AND status IN ('queued', 'running')
+	`, id)
+	if err != nil {
+		return err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if affected == 1 {
+		return nil
+	}
+
+	_, err = s.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	return ErrNotCancellable
+}
+
 func (s *SQLiteStore) ListDead(ctx context.Context, limit int) ([]jobs.Job, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id FROM jobs
+		SELECT id
+		FROM jobs
 		WHERE status = 'dead'
 		ORDER BY created_at DESC
 		LIMIT ?
@@ -484,25 +518,44 @@ func (s *SQLiteStore) ListDead(ctx context.Context, limit int) ([]jobs.Job, erro
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var result []jobs.Job
+	var ids []string
+
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
+			rows.Close()
 			return nil, err
 		}
+		ids = append(ids, id)
+	}
+
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	// Close the query before calling Get because SQLiteStore
+	// uses a single database connection.
+	result := make([]jobs.Job, 0, len(ids))
+
+	for _, id := range ids {
 		job, err := s.Get(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, job)
 	}
-	return result, rows.Err()
+
+	return result, nil
 }
 
 func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = 'queued',
 		    attempt = 0,
@@ -511,19 +564,29 @@ func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
 		    lease_until = NULL,
 		    scheduled_at = ?
 		WHERE id = ? AND status = 'dead'
-	`, time.Now().UnixMilli(), id)
+	`, time.Now().UTC().UnixMilli(), id)
 	if err != nil {
 		return err
 	}
 
-	affected, err := res.RowsAffected()
+	affected, err := result.RowsAffected()
 	if err != nil {
 		return err
 	}
-	if affected == 0 {
+
+	if affected == 1 {
+		return nil
+	}
+
+	_, err = s.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
 		return ErrNotFound
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+
+	return ErrNotFound
 }
 
 func (s *SQLiteStore) Close() error {
