@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -423,5 +424,108 @@ func TestCreateJobIdempotencyReplayAfterScheduleTime(t *testing.T) {
 	if firstJob.ID != secondJob.ID {
 		t.Fatalf("replay created a different job: %s != %s",
 			firstJob.ID, secondJob.ID)
+	}
+}
+
+func TestCreateJobConcurrentIdempotency(t *testing.T) {
+	server := newTestServer(t)
+
+	const requestCount = 20
+
+	body := []byte(`{
+		"type": "report_generation",
+		"payload": {"report_id": "CONCURRENT-001"}
+	}`)
+
+	type result struct {
+		status int
+		jobID  string
+		header string
+		err    error
+	}
+
+	results := make(chan result, requestCount)
+
+	var wg sync.WaitGroup
+
+	for i := 0; i < requestCount; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			req := httptest.NewRequest(
+				http.MethodPost,
+				"/v1/jobs",
+				bytes.NewReader(body),
+			)
+			req.Header.Set("Idempotency-Key", "concurrent-key-001")
+
+			rec := httptest.NewRecorder()
+			server.createJob(rec, req)
+
+			var job jobs.Job
+			err := json.Unmarshal(rec.Body.Bytes(), &job)
+
+			results <- result{
+				status: rec.Code,
+				jobID:  job.ID,
+				header: rec.Header().Get("Idempotency-Replayed"),
+				err:    err,
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(results)
+
+	createdCount := 0
+	replayedCount := 0
+	var originalID string
+
+	for res := range results {
+		if res.err != nil {
+			t.Fatalf("invalid response JSON: %v", res.err)
+		}
+
+		if res.jobID == "" {
+			t.Fatal("response contained an empty job ID")
+		}
+
+		if originalID == "" {
+			originalID = res.jobID
+		} else if res.jobID != originalID {
+			t.Fatalf(
+				"duplicate jobs detected: %s and %s",
+				originalID,
+				res.jobID,
+			)
+		}
+
+		switch res.status {
+		case http.StatusCreated:
+			createdCount++
+
+		case http.StatusOK:
+			replayedCount++
+			if res.header != "true" {
+				t.Fatal("replayed response missing Idempotency-Replayed header")
+			}
+
+		default:
+			t.Fatalf("unexpected HTTP status: %d", res.status)
+		}
+	}
+
+	if createdCount != 1 {
+		t.Fatalf("expected exactly 1 creation, got %d", createdCount)
+	}
+
+	if replayedCount != requestCount-1 {
+		t.Fatalf(
+			"expected %d replays, got %d",
+			requestCount-1,
+			replayedCount,
+		)
 	}
 }
