@@ -1,15 +1,18 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	mrand "math/rand"
 	"os"
+	"reflect"
 	"sync"
 	"time"
 
@@ -173,6 +176,147 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 		p.execute(ctx, workerID, job)
 	}
 }
+
+func jsonResultsEqual(a, b []byte) bool {
+	var left, right any
+
+	decode := func(data []byte, target *any) error {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+
+		if err := decoder.Decode(target); err != nil {
+			return err
+		}
+
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			if err == nil {
+				return errors.New("multiple JSON values")
+			}
+			return err
+		}
+
+		return nil
+	}
+
+	if decode(a, &left) != nil || decode(b, &right) != nil {
+		return false
+	}
+
+	return reflect.DeepEqual(left, right)
+}
+
+func (p *Pool) completeWithReconciliation(
+	ctx context.Context,
+	jobID string,
+	workerID string,
+	fencingToken int64,
+	result []byte,
+) error {
+	err := p.store.Complete(
+		ctx,
+		jobID,
+		workerID,
+		fencingToken,
+		result,
+	)
+	if err == nil {
+		return nil
+	}
+
+	// The write may have committed even though its response was lost.
+	// Use a bounded read that can still run during worker shutdown.
+	reconcileCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		2*time.Second,
+	)
+	defer cancel()
+
+	saved, readErr := p.store.Get(reconcileCtx, jobID)
+
+	if readErr == nil &&
+		saved.Status == "completed" &&
+		saved.FencingToken == fencingToken &&
+		jsonResultsEqual(saved.Result, result) {
+		slog.Warn(
+			"completion confirmed after ambiguous storage response",
+			"job_id", jobID,
+			"fencing_token", fencingToken,
+		)
+		return nil
+	}
+
+	if readErr != nil {
+		return fmt.Errorf(
+			"%w; completion reconciliation failed: %v",
+			err,
+			readErr,
+		)
+	}
+
+	return fmt.Errorf(
+		"%w; observed status=%s fencing_token=%d",
+		err,
+		saved.Status,
+		saved.FencingToken,
+	)
+}
+
+func (p *Pool) failWithReconciliation(
+	ctx context.Context,
+	jobID string,
+	workerID string,
+	fencingToken int64,
+	reason string,
+) error {
+	err := p.store.Fail(
+		ctx,
+		jobID,
+		workerID,
+		fencingToken,
+		reason,
+	)
+	if err == nil {
+		return nil
+	}
+
+	reconcileCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		2*time.Second,
+	)
+	defer cancel()
+
+	saved, readErr := p.store.Get(reconcileCtx, jobID)
+
+	if readErr == nil &&
+		(saved.Status == "queued" || saved.Status == "dead") &&
+		saved.FencingToken == fencingToken &&
+		saved.Error == reason {
+		slog.Warn(
+			"failure confirmed after ambiguous storage response",
+			"job_id", jobID,
+			"fencing_token", fencingToken,
+			"status", saved.Status,
+		)
+		return nil
+	}
+
+	if readErr != nil {
+		return fmt.Errorf(
+			"%w; failure reconciliation failed: %v",
+			err,
+			readErr,
+		)
+	}
+
+	return fmt.Errorf(
+		"%w; observed status=%s fencing_token=%d",
+		err,
+		saved.Status,
+		saved.FencingToken,
+	)
+}
+
 func (p *Pool) execute(
 	ctx context.Context,
 	workerID string,
@@ -199,7 +343,7 @@ func (p *Pool) execute(
 			append(attrs, "error", "no handler registered for job type")...,
 		)
 
-		err := p.store.Fail(
+		err := p.failWithReconciliation(
 			ctx,
 			job.ID,
 			workerID,
@@ -267,6 +411,24 @@ func (p *Pool) execute(
 	heartbeatErr := <-heartbeatDone
 
 	if heartbeatErr != nil {
+		if errors.Is(heartbeatErr, storage.ErrOwnershipLost) {
+			checkCtx, cancel := context.WithTimeout(
+				context.WithoutCancel(ctx),
+				time.Second,
+			)
+
+			saved, readErr := p.store.Get(checkCtx, job.ID)
+			cancel()
+
+			if readErr == nil && saved.Status == "cancelled" {
+				slog.Info(
+					"job cancellation confirmed after heartbeat ownership loss",
+					append(attrs, "execution_duration", duration.String())...,
+				)
+				return
+			}
+		}
+
 		p.metrics.heartbeatErrors.Add(1)
 
 		slog.Error(
@@ -305,7 +467,7 @@ func (p *Pool) execute(
 			)
 		}
 
-		err := p.store.Fail(
+		err := p.failWithReconciliation(
 			ctx,
 			job.ID,
 			workerID,
@@ -337,7 +499,7 @@ func (p *Pool) execute(
 		return
 	}
 
-	err := p.store.Complete(
+	err := p.completeWithReconciliation(
 		ctx,
 		job.ID,
 		workerID,
