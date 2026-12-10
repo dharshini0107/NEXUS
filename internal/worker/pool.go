@@ -2,10 +2,13 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -22,11 +25,24 @@ type Pool struct {
 	store             storage.JobStore
 	handlers          map[string]Handler
 	concurrency       int
+	instanceID        string
 	pollInterval      time.Duration
 	jobTimeout        time.Duration
 	leaseDuration     time.Duration
 	heartbeatInterval time.Duration
 	metrics           metrics
+}
+
+func newInstanceID() string {
+	b := make([]byte, 16)
+
+	if _, err := rand.Read(b); err == nil {
+		return hex.EncodeToString(b)
+	}
+
+	// Fallback identity if the system random source fails.
+	slog.Warn("cryptographic random source unavailable; using fallback instance ID")
+	return fmt.Sprintf("pid-%d-%d", os.Getpid(), time.Now().UnixNano())
 }
 
 func NewPool(store storage.JobStore, concurrency int) *Pool {
@@ -38,6 +54,7 @@ func NewPool(store storage.JobStore, concurrency int) *Pool {
 		store:             store,
 		handlers:          make(map[string]Handler),
 		concurrency:       concurrency,
+		instanceID:        newInstanceID(),
 		pollInterval:      500 * time.Millisecond,
 		jobTimeout:        30 * time.Second,
 		leaseDuration:     30 * time.Second,
@@ -55,6 +72,7 @@ func (p *Pool) Run(ctx context.Context) {
 
 	slog.Info(
 		"worker pool starting",
+		"instance_id", p.instanceID,
 		"concurrency", p.concurrency,
 		"poll_interval", p.pollInterval.String(),
 		"job_timeout", p.jobTimeout.String(),
@@ -63,7 +81,7 @@ func (p *Pool) Run(ctx context.Context) {
 
 	for i := 0; i < p.concurrency; i++ {
 		wg.Add(1)
-		workerID := fmt.Sprintf("worker-%d", i+1)
+		workerID := fmt.Sprintf("%s/worker-%d", p.instanceID, i+1)
 
 		go func() {
 			defer wg.Done()

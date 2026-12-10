@@ -293,8 +293,7 @@ func (s *PostgresStore) ClaimNext(
 		return jobs.Job{}, errors.New("lease duration must be at least 1ms")
 	}
 
-	now := time.Now()
-	leaseUntil := now.Add(leaseDuration).UnixMilli()
+	leaseMillis := leaseDuration.Milliseconds()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -304,11 +303,13 @@ func (s *PostgresStore) ClaimNext(
 
 	_, err = tx.ExecContext(ctx, `
 UPDATE jobs
-SET status = 'dead', worker_id = NULL, lease_until = NULL,
+SET status = 'dead',
+    worker_id = NULL,
+    lease_until = NULL,
     error = COALESCE(error, 'maximum attempts exceeded after lease expiry')
 WHERE status = 'running'
-  AND lease_until <= $1
-  AND attempt >= max_attempts`, now.UnixMilli())
+  AND lease_until <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
+  AND attempt >= max_attempts`)
 	if err != nil {
 		return jobs.Job{}, fmt.Errorf("expire exhausted jobs: %w", err)
 	}
@@ -317,14 +318,16 @@ WHERE status = 'running'
 SELECT `+postgresJobColumns+`
 FROM jobs
 WHERE (
-	(status = 'queued' AND scheduled_at <= $1)
+	(status = 'queued'
+	 AND scheduled_at <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
 	OR
-	(status = 'running' AND lease_until <= $1)
+	(status = 'running'
+	 AND lease_until <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
 )
 AND attempt < max_attempts
 ORDER BY scheduled_at ASC, created_at ASC, id ASC
 LIMIT 1
-FOR UPDATE SKIP LOCKED`, now.UnixMilli()))
+FOR UPDATE SKIP LOCKED`))
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return jobs.Job{}, ErrNoJobs
@@ -337,13 +340,16 @@ FOR UPDATE SKIP LOCKED`, now.UnixMilli()))
 UPDATE jobs
 SET status = 'running',
     worker_id = $1,
-    lease_until = $2,
+    lease_until =
+        FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $2,
     fencing_token = fencing_token + 1,
     attempt = attempt + 1
 WHERE id = $3
-RETURNING fencing_token, attempt`,
-		workerID, leaseUntil, job.ID,
-	).Scan(&job.FencingToken, &job.Attempt)
+RETURNING fencing_token, attempt, lease_until`,
+		workerID,
+		leaseMillis,
+		job.ID,
+	).Scan(&job.FencingToken, &job.Attempt, &job.LeaseUntil)
 	if err != nil {
 		return jobs.Job{}, fmt.Errorf("claim job: %w", err)
 	}
@@ -354,7 +360,7 @@ RETURNING fencing_token, attempt`,
 
 	job.Status = "running"
 	job.WorkerID = workerID
-	job.LeaseUntil = leaseUntil
+
 	return job, nil
 }
 
@@ -364,20 +370,23 @@ func (s *PostgresStore) Heartbeat(
 	fencingToken int64,
 	leaseDuration time.Duration,
 ) error {
-	now := time.Now()
+	if leaseDuration < time.Millisecond {
+		return errors.New("lease duration must be at least 1ms")
+	}
+
 	result, err := s.db.ExecContext(ctx, `
 UPDATE jobs
-SET lease_until = $1
+SET lease_until =
+    FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $1
 WHERE id = $2
   AND status = 'running'
   AND worker_id = $3
   AND fencing_token = $4
-  AND lease_until > $5`,
-		now.Add(leaseDuration).UnixMilli(),
+  AND lease_until > FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT`,
+		leaseDuration.Milliseconds(),
 		id,
 		workerID,
 		fencingToken,
-		now.UnixMilli(),
 	)
 	if err != nil {
 		return fmt.Errorf("heartbeat job: %w", err)
@@ -390,6 +399,7 @@ WHERE id = $2
 	if affected != 1 {
 		return ErrOwnershipLost
 	}
+
 	return nil
 }
 
@@ -403,7 +413,6 @@ func (s *PostgresStore) Complete(
 		return errors.New("result must be valid JSON")
 	}
 
-	now := time.Now()
 	result, err := s.db.ExecContext(ctx, `
 UPDATE jobs
 SET status = 'completed',
@@ -415,8 +424,11 @@ WHERE id = $2
   AND status = 'running'
   AND worker_id = $3
   AND fencing_token = $4
-  AND lease_until > $5`,
-		resultJSON, id, workerID, fencingToken, now.UnixMilli(),
+  AND lease_until > FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT`,
+		resultJSON,
+		id,
+		workerID,
+		fencingToken,
 	)
 	if err != nil {
 		return fmt.Errorf("complete job: %w", err)
@@ -429,6 +441,7 @@ WHERE id = $2
 	if affected != 1 {
 		return ErrOwnershipLost
 	}
+
 	return nil
 }
 
@@ -438,7 +451,6 @@ func (s *PostgresStore) Fail(
 	fencingToken int64,
 	reason string,
 ) error {
-	now := time.Now()
 	result, err := s.db.ExecContext(ctx, `
 UPDATE jobs
 SET status = CASE
@@ -450,15 +462,19 @@ SET status = CASE
     lease_until = NULL,
     scheduled_at = CASE
         WHEN attempt < max_attempts
-        THEN $2 + (1000::BIGINT * (1::BIGINT << LEAST(attempt - 1, 6)))
+        THEN FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
+             + (1000::BIGINT * (1::BIGINT << LEAST(attempt - 1, 6)))
         ELSE scheduled_at
     END
-WHERE id = $3
+WHERE id = $2
   AND status = 'running'
-  AND worker_id = $4
-  AND fencing_token = $5
-  AND lease_until > $2`,
-		reason, now.UnixMilli(), id, workerID, fencingToken,
+  AND worker_id = $3
+  AND fencing_token = $4
+  AND lease_until > FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT`,
+		reason,
+		id,
+		workerID,
+		fencingToken,
 	)
 	if err != nil {
 		return fmt.Errorf("fail job: %w", err)
@@ -471,6 +487,7 @@ WHERE id = $3
 	if affected != 1 {
 		return ErrOwnershipLost
 	}
+
 	return nil
 }
 

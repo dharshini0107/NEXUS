@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -458,5 +460,293 @@ func TestPostgresIndependentStoreInstances(t *testing.T) {
 			"expected %d unique claims across independent stores, got %d",
 			jobCount, len(claimedIDs),
 		)
+	}
+}
+
+// TestPostgresWorkerProcessHelper is invoked by the integration test as
+// a separate operating-system process. It claims one job, publishes the
+// claim metadata, and stays alive until the parent kills it.
+func TestPostgresWorkerProcessHelper(t *testing.T) {
+	if os.Getenv("NEXUS_PROCESS_HELPER") != "1" {
+		return
+	}
+
+	dsn := os.Getenv("NEXUS_PROCESS_DSN")
+	workerID := os.Getenv("NEXUS_PROCESS_WORKER_ID")
+	resultPath := os.Getenv("NEXUS_PROCESS_RESULT_PATH")
+
+	store, err := OpenPostgres(dsn)
+	if err != nil {
+		t.Fatalf("helper open PostgreSQL: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+
+	var job jobs.Job
+
+	claimDeadline := time.Now().Add(15 * time.Second)
+
+	for {
+		claimed, err := store.ClaimNext(ctx, workerID, 2*time.Second)
+		if err == nil {
+			job = claimed
+			break
+		}
+
+		if !errors.Is(err, ErrNoJobs) {
+			t.Fatalf("helper claim job: %v", err)
+		}
+
+		if time.Now().After(claimDeadline) {
+			t.Fatalf("timed out waiting for a claimable job")
+		}
+
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	result, err := json.Marshal(struct {
+		JobID        string `json:"job_id"`
+		WorkerID     string `json:"worker_id"`
+		FencingToken int64  `json:"fencing_token"`
+	}{
+		JobID:        job.ID,
+		WorkerID:     workerID,
+		FencingToken: job.FencingToken,
+	})
+	if err != nil {
+		t.Fatalf("marshal helper claim: %v", err)
+	}
+
+	tempPath := resultPath + ".tmp"
+
+	if err := os.WriteFile(tempPath, result, 0600); err != nil {
+		t.Fatalf("write helper result: %v", err)
+	}
+
+	if err := os.Rename(tempPath, resultPath); err != nil {
+		t.Fatalf("publish helper result: %v", err)
+	}
+
+	// Keep renewing the lease. The parent test kills one process
+	// while the other continues to own its job.
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if err := store.Heartbeat(
+			ctx,
+			job.ID,
+			workerID,
+			job.FencingToken,
+			2*time.Second,
+		); err != nil {
+			t.Fatalf("helper heartbeat: %v", err)
+		}
+	}
+}
+
+type postgresProcessClaim struct {
+	JobID        string `json:"job_id"`
+	WorkerID     string `json:"worker_id"`
+	FencingToken int64  `json:"fencing_token"`
+}
+
+func startPostgresWorkerProcess(
+	t *testing.T,
+	dsn string,
+	workerID string,
+	resultPath string,
+) *exec.Cmd {
+	t.Helper()
+
+	cmd := exec.Command(
+		os.Args[0],
+		"-test.run=^TestPostgresWorkerProcessHelper$",
+	)
+
+	cmd.Env = append(
+		os.Environ(),
+		"NEXUS_PROCESS_HELPER=1",
+		"NEXUS_PROCESS_DSN="+dsn,
+		"NEXUS_PROCESS_WORKER_ID="+workerID,
+		"NEXUS_PROCESS_RESULT_PATH="+resultPath,
+	)
+
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start worker process %s: %v", workerID, err)
+	}
+
+	return cmd
+}
+
+func waitForPostgresProcessClaim(
+	t *testing.T,
+	cmd *exec.Cmd,
+	resultPath string,
+) postgresProcessClaim {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(resultPath)
+		if err == nil {
+			var claim postgresProcessClaim
+			if err := json.Unmarshal(data, &claim); err != nil {
+				t.Fatalf("decode process claim: %v", err)
+			}
+
+			return claim
+		}
+
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+
+	t.Fatalf("worker process did not publish its claim")
+	return postgresProcessClaim{}
+}
+
+func stopPostgresWorkerProcess(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+
+	_ = cmd.Process.Kill()
+
+	// A non-nil error is expected because the process was killed.
+	_ = cmd.Wait()
+}
+
+func TestPostgresSeparateProcessCrashRecovery(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	ctx := context.Background()
+
+	dsn := os.Getenv("NEXUS_TEST_DATABASE_URL")
+
+	firstJobID := prefix + "process_first"
+	secondJobID := prefix + "process_second"
+
+	createPostgresTestJob(t, store, firstJobID, 3)
+	createPostgresTestJob(t, store, secondJobID, 3)
+
+	firstResult := filepath.Join(t.TempDir(), "first.json")
+	secondResult := filepath.Join(t.TempDir(), "second.json")
+	recoveryResult := filepath.Join(t.TempDir(), "recovery.json")
+
+	firstWorkerID := prefix + "process_worker_a"
+	secondWorkerID := prefix + "process_worker_b"
+	recoveryWorkerID := prefix + "process_worker_c"
+
+	firstProcess := startPostgresWorkerProcess(
+		t, dsn, firstWorkerID, firstResult,
+	)
+	defer stopPostgresWorkerProcess(t, firstProcess)
+
+	secondProcess := startPostgresWorkerProcess(
+		t, dsn, secondWorkerID, secondResult,
+	)
+	defer stopPostgresWorkerProcess(t, secondProcess)
+
+	firstClaim := waitForPostgresProcessClaim(
+		t, firstProcess, firstResult,
+	)
+	secondClaim := waitForPostgresProcessClaim(
+		t, secondProcess, secondResult,
+	)
+
+	// Two separate processes must not own the same job.
+	if firstClaim.JobID == secondClaim.JobID {
+		t.Fatalf(
+			"duplicate active claim across processes: %s",
+			firstClaim.JobID,
+		)
+	}
+
+	if firstClaim.JobID != firstJobID && firstClaim.JobID != secondJobID {
+		t.Fatalf("unexpected first process claim: %s", firstClaim.JobID)
+	}
+
+	if secondClaim.JobID != firstJobID && secondClaim.JobID != secondJobID {
+		t.Fatalf("unexpected second process claim: %s", secondClaim.JobID)
+	}
+
+	// Kill the first worker without completing or releasing its job.
+	stopPostgresWorkerProcess(t, firstProcess)
+
+	// The second process remains alive and owns the other job.
+	// A third process must reclaim the first process's expired lease.
+	recoveryProcess := startPostgresWorkerProcess(
+		t, dsn, recoveryWorkerID, recoveryResult,
+	)
+	defer stopPostgresWorkerProcess(t, recoveryProcess)
+
+	recoveryClaim := waitForPostgresProcessClaim(
+		t, recoveryProcess, recoveryResult,
+	)
+
+	if recoveryClaim.JobID != firstClaim.JobID {
+		t.Fatalf(
+			"expected recovery of abandoned job %s, got %s",
+			firstClaim.JobID,
+			recoveryClaim.JobID,
+		)
+	}
+
+	if recoveryClaim.FencingToken <= firstClaim.FencingToken {
+		t.Fatalf(
+			"fencing token did not increase after recovery: old=%d new=%d",
+			firstClaim.FencingToken,
+			recoveryClaim.FencingToken,
+		)
+	}
+
+	// The old process must no longer be allowed to heartbeat or complete.
+	if err := store.Heartbeat(
+		ctx,
+		firstClaim.JobID,
+		firstClaim.WorkerID,
+		firstClaim.FencingToken,
+		5*time.Second,
+	); !errors.Is(err, ErrOwnershipLost) {
+		t.Fatalf("expected stale heartbeat rejection, got %v", err)
+	}
+
+	if err := store.Complete(
+		ctx,
+		firstClaim.JobID,
+		firstClaim.WorkerID,
+		firstClaim.FencingToken,
+		[]byte(`{"result":"stale"}`),
+	); !errors.Is(err, ErrOwnershipLost) {
+		t.Fatalf("expected stale completion rejection, got %v", err)
+	}
+
+	// The new owner can complete the recovered job.
+	if err := store.Complete(
+		ctx,
+		recoveryClaim.JobID,
+		recoveryClaim.WorkerID,
+		recoveryClaim.FencingToken,
+		[]byte(`{"result":"recovered"}`),
+	); err != nil {
+		t.Fatalf("recovered worker could not complete job: %v", err)
+	}
+
+	job, err := store.Get(ctx, firstClaim.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if job.Status != "completed" {
+		t.Fatalf("expected completed after recovery, got %s", job.Status)
 	}
 }
