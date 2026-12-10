@@ -320,8 +320,24 @@ func main() {
 	}
 }
 
+const shutdownTimeout = 10 * time.Second
+
+func waitForWorkerShutdown(
+	workerDone <-chan struct{},
+	timeout time.Duration,
+) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-workerDone:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("worker shutdown timed out after %s", timeout)
+	}
+}
+
 func run() error {
-	// Configure structured JSON logging.
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
@@ -357,7 +373,17 @@ func run() error {
 		backend = "sqlite"
 	}
 
+	// Never close storage underneath a worker that failed to stop.
+	closeStoreOnExit := true
+
 	defer func() {
+		if !closeStoreOnExit {
+			slog.Error(
+				"database close skipped because workers may still be running",
+			)
+			return
+		}
+
 		if err := closeStore(); err != nil {
 			slog.Error("database close failed", "error", err)
 		}
@@ -398,6 +424,7 @@ func run() error {
 	})
 
 	mux := http.NewServeMux()
+
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.Handle("GET /metrics", pool.MetricsHandler())
 	mux.HandleFunc("POST /v1/jobs", server.createJob)
@@ -412,7 +439,6 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	// Start workers and track their completion.
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
 	workerDone := make(chan struct{})
 
@@ -421,7 +447,6 @@ func run() error {
 		pool.Run(workerCtx)
 	}()
 
-	// Listen for operating-system shutdown signals.
 	signalCtx, stopSignals := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
@@ -432,56 +457,118 @@ func run() error {
 	serverErr := make(chan error, 1)
 
 	go func() {
-		slog.Info(
-			"API server starting",
-			"address", ":8080",
-		)
+		slog.Info("API server starting", "address", ":8080")
 		serverErr <- httpServer.ListenAndServe()
 	}()
 
 	select {
 	case err := <-serverErr:
+		var shutdownErrors []error
+
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("HTTP server failed", "error", err)
-		} else {
-			err = nil
+			shutdownErrors = append(
+				shutdownErrors,
+				fmt.Errorf("HTTP server failed: %w", err),
+			)
+		}
+
+		// Clean up the HTTP server even when ListenAndServe fails.
+		httpCtx, cancelHTTP := context.WithTimeout(
+			context.Background(),
+			shutdownTimeout,
+		)
+
+		httpShutdownErr := httpServer.Shutdown(httpCtx)
+		cancelHTTP()
+
+		if httpShutdownErr != nil {
+			slog.Error(
+				"HTTP graceful shutdown failed",
+				"error", httpShutdownErr,
+			)
+
+			shutdownErrors = append(
+				shutdownErrors,
+				fmt.Errorf("HTTP shutdown failed: %w", httpShutdownErr),
+			)
+
+			if closeErr := httpServer.Close(); closeErr != nil {
+				shutdownErrors = append(
+					shutdownErrors,
+					fmt.Errorf("force-close HTTP server: %w", closeErr),
+				)
+			}
 		}
 
 		stopWorkers()
 
-		select {
-		case <-workerDone:
-			return err
-		case <-time.After(10 * time.Second):
-			return errors.New("worker shutdown timed out")
+		workerErr := waitForWorkerShutdown(
+			workerDone,
+			shutdownTimeout,
+		)
+
+		if workerErr != nil {
+			closeStoreOnExit = false
+			slog.Error("worker shutdown failed", "error", workerErr)
+			shutdownErrors = append(shutdownErrors, workerErr)
 		}
+
+		return errors.Join(shutdownErrors...)
 
 	case <-signalCtx.Done():
 		slog.Info("shutdown signal received")
 
-		// First, allow active HTTP requests to finish.
-		shutdownCtx, cancel := context.WithTimeout(
+		// Drain active HTTP requests first.
+		httpCtx, cancelHTTP := context.WithTimeout(
 			context.Background(),
-			10*time.Second,
+			shutdownTimeout,
 		)
 
-		err := httpServer.Shutdown(shutdownCtx)
-		cancel()
+		httpShutdownErr := httpServer.Shutdown(httpCtx)
+		cancelHTTP()
 
-		if err != nil {
-			slog.Error("HTTP graceful shutdown failed", "error", err)
-			_ = httpServer.Close()
+		var shutdownErrors []error
+
+		if httpShutdownErr != nil {
+			slog.Error(
+				"HTTP graceful shutdown failed",
+				"error", httpShutdownErr,
+			)
+
+			shutdownErrors = append(
+				shutdownErrors,
+				fmt.Errorf("HTTP shutdown failed: %w", httpShutdownErr),
+			)
+
+			if closeErr := httpServer.Close(); closeErr != nil {
+				shutdownErrors = append(
+					shutdownErrors,
+					fmt.Errorf("force-close HTTP server: %w", closeErr),
+				)
+			}
 		}
 
-		// Then stop the worker pool.
+		// Stop workers only after HTTP requests have drained.
 		slog.Info("stopping workers")
 		stopWorkers()
 
-		select {
-		case <-workerDone:
+		workerErr := waitForWorkerShutdown(
+			workerDone,
+			shutdownTimeout,
+		)
+
+		if workerErr != nil {
+			closeStoreOnExit = false
+			slog.Error("worker shutdown failed", "error", workerErr)
+			shutdownErrors = append(shutdownErrors, workerErr)
+		} else {
 			slog.Info("all workers stopped")
-		case <-time.After(10 * time.Second):
-			slog.Error("worker shutdown timed out")
+		}
+
+		if len(shutdownErrors) > 0 {
+			slog.Error("NEXUS shutdown completed with errors")
+			return errors.Join(shutdownErrors...)
 		}
 
 		slog.Info("NEXUS shutdown complete")

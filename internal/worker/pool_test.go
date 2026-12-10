@@ -130,3 +130,58 @@ func waitForStatus(
 	t.Fatalf("expected status %s, got %s", expected, job.Status)
 	return jobs.Job{}
 }
+func TestPoolRunReturnsAfterContextCancellation(t *testing.T) {
+	store := newTestStore(t)
+
+	job := jobs.Job{
+		ID:          "shutdown-001",
+		Type:        "shutdown-test",
+		Payload:     json.RawMessage(`{}`),
+		Status:      "queued",
+		CreatedAt:   time.Now().UTC(),
+		ScheduledAt: time.Now().UTC(),
+	}
+
+	if err := store.Create(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewPool(store, 1)
+
+	handlerStarted := make(chan struct{})
+
+	pool.Register("shutdown-test", func(
+		ctx context.Context,
+		payload json.RawMessage,
+	) (json.RawMessage, error) {
+		close(handlerStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	workerDone := make(chan struct{})
+
+	go func() {
+		pool.Run(ctx)
+		close(workerDone)
+	}()
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("worker did not start the handler")
+	}
+
+	cancel()
+
+	select {
+	case <-workerDone:
+		// Expected: cooperative handler exited and pool stopped.
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker pool did not stop after context cancellation")
+	}
+}
