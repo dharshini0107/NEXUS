@@ -75,6 +75,26 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	_, err := s.store.QueueStats(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status":  "not_ready",
+			"service": "nexus-api",
+			"reason":  "storage_unavailable",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ready",
+		"service": "nexus-api",
+	})
+}
+
 func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 
@@ -432,6 +452,7 @@ func run() error {
 	mux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
 	mux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
 	mux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
+	mux.HandleFunc("GET /readyz", server.ready)
 
 	httpServer := &http.Server{
 		Addr:              ":8080",

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -55,12 +56,10 @@ func (p *Pool) MetricsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m := p.Metrics()
 
-		queue, err := p.store.QueueStats(r.Context())
-		if err != nil {
-			http.Error(w, "could not retrieve queue metrics",
-				http.StatusServiceUnavailable)
-			return
-		}
+		// Queue metrics must not block a metrics scrape indefinitely.
+		queueCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		queue, queueErr := p.store.QueueStats(queueCtx)
+		cancel()
 
 		w.Header().Set(
 			"Content-Type",
@@ -79,101 +78,66 @@ func (p *Pool) MetricsHandler() http.Handler {
 			fmt.Fprintf(w, "%s %d\n", name, value)
 		}
 
+		available := int64(1)
+		if queueErr != nil {
+			available = 0
+		}
+
 		writeGauge(
-			"nexus_active_workers",
-			"Number of worker goroutines currently running.",
-			m.ActiveWorkers,
+			"nexus_queue_metrics_available",
+			"Whether queue metrics were successfully retrieved from storage.",
+			available,
 		)
-		writeGauge(
-			"nexus_active_jobs",
-			"Number of jobs currently being executed.",
-			m.ActiveJobs,
-		)
-		writeCounter(
-			"nexus_jobs_claimed_total",
-			"Total jobs successfully claimed by workers.",
-			m.JobsClaimed,
-		)
-		writeCounter(
-			"nexus_jobs_completed_total",
-			"Total jobs successfully completed and persisted.",
-			m.JobsCompleted,
-		)
-		writeCounter(
-			"nexus_job_handler_errors_total",
-			"Total handler errors, including missing handlers.",
-			m.HandlerErrors,
-		)
-		writeCounter(
-			"nexus_job_failures_recorded_total",
-			"Total failed executions successfully recorded by storage.",
-			m.FailuresRecorded,
-		)
-		writeCounter(
-			"nexus_claim_errors_total",
-			"Total job claim operations that failed unexpectedly.",
-			m.ClaimErrors,
-		)
-		writeCounter(
-			"nexus_heartbeat_errors_total",
-			"Total worker lease heartbeat failures.",
-			m.HeartbeatErrors,
-		)
-		writeCounter(
-			"nexus_storage_update_errors_total",
-			"Total failed job state update operations.",
-			m.StorageUpdateErrors,
-		)
+
+		writeGauge("nexus_active_workers",
+			"Number of worker goroutines currently running.", m.ActiveWorkers)
+		writeGauge("nexus_active_jobs",
+			"Number of jobs currently being executed.", m.ActiveJobs)
+
+		writeCounter("nexus_jobs_claimed_total",
+			"Total jobs successfully claimed by workers.", m.JobsClaimed)
+		writeCounter("nexus_jobs_completed_total",
+			"Total jobs successfully completed and persisted.", m.JobsCompleted)
+		writeCounter("nexus_job_handler_errors_total",
+			"Total handler errors, including missing handlers.", m.HandlerErrors)
+		writeCounter("nexus_job_failures_recorded_total",
+			"Total failed executions successfully recorded by storage.", m.FailuresRecorded)
+		writeCounter("nexus_claim_errors_total",
+			"Total job claim operations that failed unexpectedly.", m.ClaimErrors)
+		writeCounter("nexus_heartbeat_errors_total",
+			"Total worker lease heartbeat failures.", m.HeartbeatErrors)
+		writeCounter("nexus_storage_update_errors_total",
+			"Total failed job state update operations.", m.StorageUpdateErrors)
 
 		fmt.Fprintln(w, "# HELP nexus_job_execution_duration_seconds_sum Total handler execution time in seconds.")
 		fmt.Fprintln(w, "# TYPE nexus_job_execution_duration_seconds_sum counter")
-		fmt.Fprintf(
-			w,
-			"nexus_job_execution_duration_seconds_sum %.9f\n",
-			float64(m.ExecutionDurationNS)/float64(time.Second),
-		)
+		fmt.Fprintf(w, "nexus_job_execution_duration_seconds_sum %.9f\n",
+			float64(m.ExecutionDurationNS)/float64(time.Second))
 
 		fmt.Fprintln(w, "# HELP nexus_job_execution_duration_seconds_count Total handler executions observed.")
 		fmt.Fprintln(w, "# TYPE nexus_job_execution_duration_seconds_count counter")
-		fmt.Fprintf(
-			w,
-			"nexus_job_execution_duration_seconds_count %d\n",
-			m.ExecutionCount,
-		)
+		fmt.Fprintf(w, "nexus_job_execution_duration_seconds_count %d\n",
+			m.ExecutionCount)
 
-		// Queue metrics
-		writeGauge(
-			"nexus_queue_jobs",
-			"Total number of queued jobs, including scheduled jobs.",
-			queue.Queued,
-		)
-		writeGauge(
-			"nexus_running_jobs",
-			"Number of jobs currently marked running in storage.",
-			queue.Running,
-		)
-		writeGauge(
-			"nexus_completed_jobs",
-			"Total number of completed jobs currently in storage.",
-			queue.Completed,
-		)
-		writeGauge(
-			"nexus_dead_jobs",
-			"Total number of dead-lettered jobs currently in storage.",
-			queue.Dead,
-		)
-		writeGauge(
-			"nexus_cancelled_jobs",
-			"Total number of cancelled jobs currently in storage.",
-			queue.Cancelled,
-		)
+		// Do not emit stale or fabricated queue values during an outage.
+		if queueErr != nil {
+			return
+		}
+
+		writeGauge("nexus_queue_jobs",
+			"Total number of queued jobs, including scheduled jobs.", queue.Queued)
+		writeGauge("nexus_running_jobs",
+			"Number of jobs currently marked running in storage.", queue.Running)
+		writeGauge("nexus_completed_jobs",
+			"Total number of completed jobs currently in storage.", queue.Completed)
+		writeGauge("nexus_dead_jobs",
+			"Total number of dead-lettered jobs currently in storage.", queue.Dead)
+		writeGauge("nexus_cancelled_jobs",
+			"Total number of cancelled jobs currently in storage.", queue.Cancelled)
 
 		fmt.Fprintln(w, "# HELP nexus_oldest_queued_wait_seconds Age in seconds of the oldest due queued job.")
 		fmt.Fprintln(w, "# TYPE nexus_oldest_queued_wait_seconds gauge")
-		fmt.Fprintf(
-			w,
-			"nexus_oldest_queued_wait_seconds %.3f\n",
-			queue.OldestQueuedWaitSeconds,
-		)
+		fmt.Fprintf(w, "nexus_oldest_queued_wait_seconds %.3f\n",
+			queue.OldestQueuedWaitSeconds)
 	})
 }

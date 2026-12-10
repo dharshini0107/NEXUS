@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,9 @@ func TestMetricsHandler(t *testing.T) {
 	}
 
 	body := recorder.Body.String()
+	if !strings.Contains(body, "nexus_queue_metrics_available 1") {
+		t.Error("expected queue metrics availability to be 1")
+	}
 
 	expected := []string{
 		"nexus_jobs_claimed_total 7",
@@ -83,5 +87,49 @@ func TestMetricsHandler(t *testing.T) {
 		if !strings.Contains(body, value) {
 			t.Errorf("metrics response missing %q", value)
 		}
+	}
+}
+
+func TestMetricsHandlerSurvivesStorageFailure(t *testing.T) {
+	store, err := storage.OpenSQLite(
+		filepath.Join(t.TempDir(), "metrics-outage.db"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewPool(store, 1)
+	pool.metrics.jobsClaimed.Store(17)
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	recorder := httptest.NewRecorder()
+
+	pool.MetricsHandler().ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200 during storage failure, got %d",
+			recorder.Code)
+	}
+
+	body := recorder.Body.String()
+
+	expected := []string{
+		"nexus_queue_metrics_available 0",
+		"nexus_jobs_claimed_total 17",
+		"nexus_active_workers 0",
+	}
+
+	for _, value := range expected {
+		if !strings.Contains(body, value) {
+			t.Errorf("metrics response missing %q", value)
+		}
+	}
+
+	if strings.Contains(body, "nexus_queue_jobs ") {
+		t.Error("queue metrics must not be emitted when storage is unavailable")
 	}
 }
