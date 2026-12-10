@@ -215,6 +215,8 @@ func TestWorkerReconcilesAmbiguousCompletion(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	done := make(chan struct{})
 
 	go func() {
@@ -228,10 +230,20 @@ func TestWorkerReconcilesAmbiguousCompletion(t *testing.T) {
 		t.Fatalf("unexpected result: %s", got.Result)
 	}
 
-	if pool.Metrics().JobsCompleted != 1 {
-		t.Fatal("ambiguous completion was not reconciled")
+	// The database may show completed before the worker updates
+	// its in-memory completion counter.
+	deadline := time.Now().Add(2 * time.Second)
+
+	for pool.Metrics().JobsCompleted != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 
+	if got := pool.Metrics().JobsCompleted; got != 1 {
+		t.Fatalf(
+			"expected JobsCompleted metric to be 1 after reconciliation, got %d",
+			got,
+		)
+	}
 	cancel()
 
 	select {

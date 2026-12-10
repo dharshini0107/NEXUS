@@ -381,13 +381,23 @@ func (p *Pool) execute(
 				return
 
 			case <-ticker.C:
-				err := p.store.Heartbeat(
+				// A heartbeat must not block until the entire job timeout.
+				// Bound it to half the lease duration so ownership loss is
+				// detected while there is still time for the lease to expire.
+				heartbeatCallCtx, cancelHeartbeat := context.WithTimeout(
 					heartbeatCtx,
+					p.leaseDuration/2,
+				)
+
+				err := p.store.Heartbeat(
+					heartbeatCallCtx,
 					job.ID,
 					workerID,
 					job.FencingToken,
 					p.leaseDuration,
 				)
+
+				cancelHeartbeat()
 
 				if err != nil {
 					heartbeatDone <- err
