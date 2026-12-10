@@ -2,12 +2,13 @@ package worker
 
 import (
 	"context"
-	"crypto/rand"
+	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	mrand "math/rand"
 	"os"
 	"sync"
 	"time"
@@ -36,7 +37,7 @@ type Pool struct {
 func newInstanceID() string {
 	b := make([]byte, 16)
 
-	if _, err := rand.Read(b); err == nil {
+	if _, err := crand.Read(b); err == nil {
 		return hex.EncodeToString(b)
 	}
 
@@ -100,14 +101,22 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 	slog.Info("worker started", "worker_id", workerID)
 	defer slog.Info("worker stopped", "worker_id", workerID)
 
+	consecutiveClaimErrors := 0
+
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		job, err := p.store.ClaimNext(ctx, workerID, p.leaseDuration)
+		job, err := p.store.ClaimNext(
+			ctx,
+			workerID,
+			p.leaseDuration,
+		)
 
 		if errors.Is(err, storage.ErrNoJobs) {
+			consecutiveClaimErrors = 0
+
 			select {
 			case <-ctx.Done():
 				return
@@ -121,21 +130,34 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 				return
 			}
 
+			consecutiveClaimErrors++
 			p.metrics.claimErrors.Add(1)
+
+			retryDelay := p.claimRetryDelay(consecutiveClaimErrors)
+
 			slog.Error(
-				"job claim failed",
+				"job claim failed; retrying",
 				"worker_id", workerID,
+				"consecutive_errors", consecutiveClaimErrors,
+				"retry_after", retryDelay.String(),
 				"error", err,
 			)
 
+			timer := time.NewTimer(retryDelay)
+
 			select {
 			case <-ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
 				return
-			case <-time.After(p.pollInterval):
+
+			case <-timer.C:
 				continue
 			}
 		}
 
+		consecutiveClaimErrors = 0
 		p.metrics.jobsClaimed.Add(1)
 
 		slog.Info(
@@ -151,7 +173,6 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 		p.execute(ctx, workerID, job)
 	}
 }
-
 func (p *Pool) execute(
 	ctx context.Context,
 	workerID string,
@@ -339,4 +360,37 @@ func (p *Pool) execute(
 		"job completed",
 		append(attrs, "execution_duration", duration.String())...,
 	)
+}
+
+// claimRetryDelay returns a bounded exponential backoff with jitter.
+// Jitter prevents multiple workers from retrying simultaneously.
+func (p *Pool) claimRetryDelay(attempt int) time.Duration {
+	const maxDelay = 10 * time.Second
+
+	delay := p.pollInterval
+	if delay <= 0 {
+		delay = 500 * time.Millisecond
+	}
+
+	if attempt < 1 {
+		attempt = 1
+	}
+
+	for i := 1; i < attempt; i++ {
+		if delay >= maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+
+	jittered := time.Duration(
+		float64(delay) * (0.5 + mrand.Float64()),
+	)
+
+	if jittered > maxDelay {
+		return maxDelay
+	}
+
+	return jittered
 }
