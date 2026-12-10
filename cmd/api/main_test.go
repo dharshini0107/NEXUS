@@ -288,3 +288,140 @@ func TestRetryMissingJobReturnsNotFound(t *testing.T) {
 		t.Fatalf("expected 404, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCreateJobIdempotencyReplay(t *testing.T) {
+	server := newTestServer(t)
+
+	body := []byte(`{
+        "type":"report_generation",
+        "payload":{"report_id":"IDEM-001"}
+    }`)
+
+	create := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(
+			http.MethodPost, "/v1/jobs", bytes.NewReader(body),
+		)
+		req.Header.Set("Idempotency-Key", "test-key-001")
+
+		rec := httptest.NewRecorder()
+		server.createJob(rec, req)
+		return rec
+	}
+
+	first := create()
+	if first.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", first.Code, first.Body.String())
+	}
+
+	var firstJob jobs.Job
+	if err := json.Unmarshal(first.Body.Bytes(), &firstJob); err != nil {
+		t.Fatal(err)
+	}
+
+	second := create()
+	if second.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", second.Code, second.Body.String())
+	}
+
+	var secondJob jobs.Job
+	if err := json.Unmarshal(second.Body.Bytes(), &secondJob); err != nil {
+		t.Fatal(err)
+	}
+
+	if firstJob.ID != secondJob.ID {
+		t.Fatalf("duplicate jobs created: %s and %s",
+			firstJob.ID, secondJob.ID)
+	}
+
+	if second.Header().Get("Idempotency-Replayed") != "true" {
+		t.Fatal("expected Idempotency-Replayed header")
+	}
+}
+
+func TestCreateJobIdempotencyConflict(t *testing.T) {
+	server := newTestServer(t)
+
+	create := func(reportID string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"type": "report_generation",
+			"payload": map[string]string{
+				"report_id": reportID,
+			},
+		})
+
+		req := httptest.NewRequest(
+			http.MethodPost, "/v1/jobs", bytes.NewReader(body),
+		)
+		req.Header.Set("Idempotency-Key", "conflict-key")
+
+		rec := httptest.NewRecorder()
+		server.createJob(rec, req)
+		return rec
+	}
+
+	first := create("RPT-001")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", first.Code)
+	}
+
+	second := create("RPT-002")
+	if second.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s",
+			second.Code, second.Body.String())
+	}
+}
+
+func TestCreateJobIdempotencyReplayAfterScheduleTime(t *testing.T) {
+	server := newTestServer(t)
+
+	runAt := time.Now().UTC().Add(200 * time.Millisecond)
+
+	body, err := json.Marshal(map[string]any{
+		"type":    "report_generation",
+		"payload": map[string]string{"report_id": "SCHEDULED-001"},
+		"run_at":  runAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	create := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(
+			http.MethodPost, "/v1/jobs", bytes.NewReader(body),
+		)
+		req.Header.Set("Idempotency-Key", "scheduled-replay-key")
+
+		rec := httptest.NewRecorder()
+		server.createJob(rec, req)
+		return rec
+	}
+
+	first := create()
+	if first.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s",
+			first.Code, first.Body.String())
+	}
+
+	var firstJob jobs.Job
+	if err := json.Unmarshal(first.Body.Bytes(), &firstJob); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(300 * time.Millisecond)
+
+	second := create()
+	if second.Code != http.StatusOK {
+		t.Fatalf("expected replay 200, got %d: %s",
+			second.Code, second.Body.String())
+	}
+
+	var secondJob jobs.Job
+	if err := json.Unmarshal(second.Body.Bytes(), &secondJob); err != nil {
+		t.Fatal(err)
+	}
+
+	if firstJob.ID != secondJob.ID {
+		t.Fatalf("replay created a different job: %s != %s",
+			firstJob.ID, secondJob.ID)
+	}
+}

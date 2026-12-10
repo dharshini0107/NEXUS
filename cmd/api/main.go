@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +29,42 @@ type CreateJobRequest struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
 	RunAt   *time.Time      `json:"run_at,omitempty"`
+}
+
+func requestFingerprint(req CreateJobRequest) (string, error) {
+	decoder := json.NewDecoder(strings.NewReader(string(req.Payload)))
+	decoder.UseNumber()
+
+	var payload any
+	if err := decoder.Decode(&payload); err != nil {
+		return "", err
+	}
+
+	canonicalPayload, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	var runAt int64
+	if req.RunAt != nil {
+		runAt = req.RunAt.UTC().UnixMilli()
+	}
+
+	data, err := json.Marshal(struct {
+		Type    string          `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+		RunAt   int64           `json:"run_at"`
+	}{
+		Type:    req.Type,
+		Payload: canonicalPayload,
+		RunAt:   runAt,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -62,13 +100,31 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	key := r.Header.Get("Idempotency-Key")
+
+	if key != "" {
+		if strings.TrimSpace(key) != key || len(key) > 128 {
+			http.Error(w, "invalid Idempotency-Key",
+				http.StatusBadRequest)
+			return
+		}
+
+		for i := 0; i < len(key); i++ {
+			if key[i] < 0x21 || key[i] > 0x7e {
+				http.Error(w, "invalid Idempotency-Key",
+					http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	scheduledAt := now
 
 	if req.RunAt != nil {
 		scheduledAt = req.RunAt.UTC()
 
-		if scheduledAt.Before(now) {
+		if scheduledAt.Before(now) && key == "" {
 			http.Error(w, "run_at must not be in the past",
 				http.StatusBadRequest)
 			return
@@ -91,14 +147,63 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		ScheduledAt: scheduledAt,
 	}
 
-	if err := s.store.Create(r.Context(), job); err != nil {
-		slog.Error("failed to persist job", "error", err)
-		http.Error(w, "could not create job",
-			http.StatusInternalServerError)
-		return
+	status := http.StatusCreated
+
+	if key != "" {
+		fingerprint, err := requestFingerprint(req)
+		if err != nil {
+			http.Error(w, "could not fingerprint request",
+				http.StatusInternalServerError)
+			return
+		}
+
+		existing, created, err := s.store.CreateIdempotent(
+			r.Context(),
+			job,
+			key,
+			fingerprint,
+			req.RunAt != nil,
+		)
+
+		// Handle scheduled jobs whose run_at is in the past.
+		if errors.Is(err, storage.ErrScheduledInPast) {
+			http.Error(w, "run_at must not be in the past",
+				http.StatusBadRequest)
+			return
+		}
+
+		if errors.Is(err, storage.ErrIdempotencyConflict) {
+			http.Error(w, "idempotency key already used with different request",
+				http.StatusConflict)
+			return
+		}
+
+		if err != nil {
+			slog.Error("failed to persist idempotent job",
+				"job_id", id,
+				"error", err,
+			)
+			http.Error(w, "could not create job",
+				http.StatusInternalServerError)
+			return
+		}
+
+		job = existing
+
+		if !created {
+			status = http.StatusOK
+			w.Header().Set("Idempotency-Replayed", "true")
+		}
+	} else {
+		if err := s.store.Create(r.Context(), job); err != nil {
+			slog.Error("failed to persist job", "error", err)
+			http.Error(w, "could not create job",
+				http.StatusInternalServerError)
+			return
+		}
 	}
 
-	writeJSON(w, http.StatusCreated, job)
+	writeJSON(w, status, job)
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {

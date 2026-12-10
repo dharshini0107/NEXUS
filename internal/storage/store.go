@@ -9,11 +9,13 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("job not found")
-	ErrNoJobs         = errors.New("no queued jobs available")
-	ErrOwnershipLost  = errors.New("job ownership lost")
-	ErrNotCancellable = errors.New("job cannot be cancelled")
-	ErrNotRetryable   = errors.New("job is not eligible for retry")
+	ErrNotFound            = errors.New("job not found")
+	ErrNoJobs              = errors.New("no queued jobs available")
+	ErrOwnershipLost       = errors.New("job ownership lost")
+	ErrNotCancellable      = errors.New("job cannot be cancelled")
+	ErrNotRetryable        = errors.New("job is not eligible for retry")
+	ErrIdempotencyConflict = errors.New("idempotency key reused with different request")
+	ErrScheduledInPast     = errors.New("scheduled time is in the past")
 )
 
 type QueueStats struct {
@@ -27,6 +29,14 @@ type QueueStats struct {
 
 type JobStore interface {
 	Create(ctx context.Context, job jobs.Job) error
+	CreateIdempotent(
+		ctx context.Context,
+		job jobs.Job,
+		key string,
+		fingerprint string,
+		validateSchedule bool,
+	) (jobs.Job, bool, error)
+
 	Get(ctx context.Context, id string) (jobs.Job, error)
 	ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (jobs.Job, error)
 	Heartbeat(ctx context.Context, id, workerID string, fencingToken int64, leaseDuration time.Duration) error
