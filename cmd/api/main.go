@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -326,15 +327,43 @@ func run() error {
 	}))
 	slog.SetDefault(logger)
 
-	if err := os.MkdirAll("data", 0755); err != nil {
-		return err
+	var store storage.JobStore
+	var closeStore func() error
+	var backend string
+
+	dsn := os.Getenv("NEXUS_DATABASE_URL")
+
+	if dsn != "" {
+		postgresStore, err := storage.OpenPostgres(dsn)
+		if err != nil {
+			return fmt.Errorf("initialize PostgreSQL: %w", err)
+		}
+
+		store = postgresStore
+		closeStore = postgresStore.Close
+		backend = "postgresql"
+	} else {
+		if err := os.MkdirAll("data", 0755); err != nil {
+			return err
+		}
+
+		sqliteStore, err := storage.OpenSQLite("data/nexus.db")
+		if err != nil {
+			return fmt.Errorf("initialize SQLite: %w", err)
+		}
+
+		store = sqliteStore
+		closeStore = sqliteStore.Close
+		backend = "sqlite"
 	}
 
-	store, err := storage.OpenSQLite("data/nexus.db")
-	if err != nil {
-		return err
-	}
-	defer store.Close()
+	defer func() {
+		if err := closeStore(); err != nil {
+			slog.Error("database close failed", "error", err)
+		}
+	}()
+
+	slog.Info("database initialized", "backend", backend)
 
 	server := &Server{
 		store: store,
