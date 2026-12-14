@@ -186,7 +186,6 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			req.RunAt != nil,
 		)
 
-		// Handle scheduled jobs whose run_at is in the past.
 		if errors.Is(err, storage.ErrScheduledInPast) {
 			http.Error(w, "run_at must not be in the past",
 				http.StatusBadRequest)
@@ -363,6 +362,13 @@ func run() error {
 	}))
 	slog.SetDefault(logger)
 
+	// Load and validate API authentication configuration before
+	// initializing the database.
+	apiToken, err := loadAPIToken()
+	if err != nil {
+		return fmt.Errorf("API authentication configuration: %w", err)
+	}
+
 	var store storage.JobStore
 	var closeStore func() error
 	var backend string
@@ -443,21 +449,40 @@ func run() error {
 		return json.Marshal(result)
 	})
 
-	mux := http.NewServeMux()
+	// Public endpoints.
+	publicMux := http.NewServeMux()
 
+	publicMux.HandleFunc("GET /healthz", server.health)
+	publicMux.HandleFunc("GET /readyz", server.ready)
+
+	// Protected endpoints.
+	protectedMux := http.NewServeMux()
+
+	protectedMux.Handle("GET /metrics", pool.MetricsHandler())
+	protectedMux.HandleFunc("POST /v1/jobs", server.createJob)
+	protectedMux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
+	protectedMux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
+	protectedMux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
+	protectedMux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
+
+	// Every other route requires authentication.
+	mux := http.NewServeMux()
+	mux.Handle("/", bearerAuth(apiToken, protectedMux))
+
+	// Exact public routes take precedence over the catch-all route.
 	mux.HandleFunc("GET /healthz", server.health)
-	mux.Handle("GET /metrics", pool.MetricsHandler())
-	mux.HandleFunc("POST /v1/jobs", server.createJob)
-	mux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
-	mux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
-	mux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
-	mux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
 	mux.HandleFunc("GET /readyz", server.ready)
 
+	address := configuredAddress()
+
 	httpServer := &http.Server{
-		Addr:              ":8080",
+		Addr:              address,
 		Handler:           mux,
+		ReadTimeout:       10 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
@@ -478,7 +503,7 @@ func run() error {
 	serverErr := make(chan error, 1)
 
 	go func() {
-		slog.Info("API server starting", "address", ":8080")
+		slog.Info("API server starting", "address", address)
 		serverErr <- httpServer.ListenAndServe()
 	}()
 
