@@ -199,8 +199,8 @@ func BenchmarkPostgresCreate(b *testing.B) {
 	b.Cleanup(func() {
 		_, err := store.db.ExecContext(
 			context.Background(),
-			"DELETE FROM jobs WHERE id LIKE $1",
-			prefix+"%",
+			"DELETE FROM jobs WHERE left(id, length($1)) = $1",
+			prefix,
 		)
 		if err != nil {
 			b.Error(err)
@@ -244,8 +244,8 @@ func BenchmarkPostgresClaimNext(b *testing.B) {
 	b.Cleanup(func() {
 		_, err := store.db.ExecContext(
 			context.Background(),
-			"DELETE FROM jobs WHERE id LIKE $1",
-			prefix+"%",
+			"DELETE FROM jobs WHERE left(id, length($1)) = $1",
+			prefix,
 		)
 		if err != nil {
 			b.Error(err)

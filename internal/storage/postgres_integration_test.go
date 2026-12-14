@@ -32,8 +32,8 @@ func newPostgresTestStore(t *testing.T) (*PostgresStore, string) {
 
 	t.Cleanup(func() {
 		_, err := store.db.Exec(
-			`DELETE FROM jobs WHERE id LIKE $1`,
-			prefix+"%",
+			`DELETE FROM jobs WHERE left(id, length($1)) = $1`,
+			prefix,
 		)
 		if err != nil {
 			t.Errorf("cleanup PostgreSQL test jobs: %v", err)

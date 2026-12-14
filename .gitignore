@@ -11,3 +11,10 @@ coverage.out
 
 # IDE settings
 .vscode/
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Docker
+*.log
