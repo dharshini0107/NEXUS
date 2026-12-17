@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,25 +24,167 @@ const (
 )
 
 type runtimeConfig struct {
-	role        string
-	databaseURL string
-	apiAddress  string
-	metricsAddr string
-	apiToken    string
+	role               string
+	databaseURL        string
+	apiAddress         string
+	metricsAddr        string
+	apiToken           string
+	workerConcurrency  int
+	maxRequestBytes    int64
+	retentionDays      int
+	maxQueuedJobs      int64
+	workerDrainTimeout time.Duration
+	dbMaxOpen          int
+	dbMaxIdle          int
+	workerPollInterval time.Duration
+	jobTimeout         time.Duration
+	leaseDuration      time.Duration
+	heartbeatInterval  time.Duration
+}
+
+func envInt(name string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func configuredMaxRequestBytes() int64 { return int64(envInt("NEXUS_MAX_REQUEST_BYTES", 64*1024)) }
+
+func startRetentionMaintenance(store storage.JobStore, days int) func() {
+	if days <= 0 {
+		return func() {}
+	}
+	lifecycle, ok := store.(storage.LifecycleStore)
+	if !ok {
+		slog.Error("retention configured but storage does not support lifecycle cleanup")
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			cleanup := func() {
+				cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
+				for {
+					callCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+					n, err := lifecycle.PurgeTerminalBefore(callCtx, cutoff, 1000)
+					stop()
+					if err != nil {
+						slog.Error("terminal job retention cleanup failed", "error", err)
+						return
+					}
+					if n < 1000 {
+						return
+					}
+				}
+			}
+			cleanup()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+func validateIntegerEnvironment(names ...string) error {
+	for _, name := range names {
+		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+			if _, err := strconv.Atoi(value); err != nil {
+				return fmt.Errorf("%s must be an integer: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func strictDuration(name string, fallback time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return parsed, nil
 }
 
 func loadRuntimeConfig() (runtimeConfig, error) {
+	if err := validateIntegerEnvironment("NEXUS_WORKER_CONCURRENCY", "NEXUS_MAX_REQUEST_BYTES", "NEXUS_TERMINAL_RETENTION_DAYS", "NEXUS_MAX_QUEUED_JOBS", "NEXUS_DB_MAX_OPEN_CONNS", "NEXUS_DB_MAX_IDLE_CONNS"); err != nil {
+		return runtimeConfig{}, err
+	}
+	poll, err := strictDuration("NEXUS_WORKER_POLL_INTERVAL", 500*time.Millisecond)
+	if err != nil {
+		return runtimeConfig{}, err
+	}
+	jobTimeout, err := strictDuration("NEXUS_JOB_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return runtimeConfig{}, err
+	}
+	lease, err := strictDuration("NEXUS_LEASE_DURATION", 30*time.Second)
+	if err != nil {
+		return runtimeConfig{}, err
+	}
+	heartbeat, err := strictDuration("NEXUS_HEARTBEAT_INTERVAL", 10*time.Second)
+	if err != nil {
+		return runtimeConfig{}, err
+	}
+	drainTimeout, err := strictDuration("NEXUS_WORKER_DRAIN_TIMEOUT", 40*time.Second)
+	if err != nil {
+		return runtimeConfig{}, err
+	}
+	if heartbeat >= lease {
+		return runtimeConfig{}, errors.New("NEXUS_HEARTBEAT_INTERVAL must be shorter than NEXUS_LEASE_DURATION")
+	}
 	cfg := runtimeConfig{
-		role:        strings.ToLower(strings.TrimSpace(os.Getenv("NEXUS_ROLE"))),
-		databaseURL: strings.TrimSpace(os.Getenv("NEXUS_DATABASE_URL")),
-		apiAddress:  configuredAddress(),
-		metricsAddr: strings.TrimSpace(os.Getenv("NEXUS_METRICS_ADDR")),
+		role:               strings.ToLower(strings.TrimSpace(os.Getenv("NEXUS_ROLE"))),
+		databaseURL:        strings.TrimSpace(os.Getenv("NEXUS_DATABASE_URL")),
+		apiAddress:         configuredAddress(),
+		metricsAddr:        strings.TrimSpace(os.Getenv("NEXUS_METRICS_ADDR")),
+		workerConcurrency:  envInt("NEXUS_WORKER_CONCURRENCY", defaultWorkerConcurrency),
+		maxRequestBytes:    int64(envInt("NEXUS_MAX_REQUEST_BYTES", 64*1024)),
+		retentionDays:      envInt("NEXUS_TERMINAL_RETENTION_DAYS", 0),
+		maxQueuedJobs:      int64(envInt("NEXUS_MAX_QUEUED_JOBS", 0)),
+		workerDrainTimeout: drainTimeout,
+		workerPollInterval: poll, jobTimeout: jobTimeout, leaseDuration: lease, heartbeatInterval: heartbeat,
+		dbMaxOpen: envInt("NEXUS_DB_MAX_OPEN_CONNS", 20),
+		dbMaxIdle: envInt("NEXUS_DB_MAX_IDLE_CONNS", 5),
 	}
 
 	if cfg.role == "" {
 		cfg.role = "all"
 	}
 
+	if cfg.dbMaxOpen < 1 || cfg.dbMaxOpen > 500 {
+		return cfg, errors.New("NEXUS_DB_MAX_OPEN_CONNS must be between 1 and 500")
+	}
+	if cfg.dbMaxIdle < 0 || cfg.dbMaxIdle > cfg.dbMaxOpen {
+		return cfg, errors.New("NEXUS_DB_MAX_IDLE_CONNS must be between 0 and NEXUS_DB_MAX_OPEN_CONNS")
+	}
+	if cfg.workerConcurrency < 1 || cfg.workerConcurrency > 256 {
+		return cfg, errors.New("NEXUS_WORKER_CONCURRENCY must be between 1 and 256")
+	}
+	if cfg.maxRequestBytes < 1024 || cfg.maxRequestBytes > 10*1024*1024 {
+		return cfg, errors.New("NEXUS_MAX_REQUEST_BYTES must be between 1024 and 10485760")
+	}
+	if cfg.maxQueuedJobs < 0 {
+		return cfg, errors.New("NEXUS_MAX_QUEUED_JOBS must be zero or greater")
+	}
+	if cfg.retentionDays < 0 || cfg.retentionDays > 36500 {
+		return cfg, errors.New("NEXUS_TERMINAL_RETENTION_DAYS must be between 0 and 36500")
+	}
 	if cfg.role != "all" && cfg.role != "api" && cfg.role != "worker" {
 		return cfg, fmt.Errorf(
 			"invalid NEXUS_ROLE %q: expected all, api, or worker",
@@ -79,7 +222,7 @@ func openRuntimeStore(cfg runtimeConfig) (
 	error,
 ) {
 	if cfg.databaseURL != "" {
-		store, err := storage.OpenPostgres(cfg.databaseURL)
+		store, err := storage.OpenPostgresWithPool(cfg.databaseURL, cfg.dbMaxOpen, cfg.dbMaxIdle)
 		if err != nil {
 			return nil, nil, "", fmt.Errorf(
 				"initialize PostgreSQL: %w",
@@ -108,8 +251,9 @@ func openRuntimeStore(cfg runtimeConfig) (
 	return store, store.Close, "sqlite", nil
 }
 
-func newWorkerPool(store storage.JobStore) *worker.Pool {
-	pool := worker.NewPool(store, defaultWorkerConcurrency)
+func newWorkerPool(store storage.JobStore, cfg runtimeConfig) *worker.Pool {
+	pool := worker.NewPool(store, cfg.workerConcurrency)
+	pool.ConfigureTiming(cfg.workerPollInterval, cfg.jobTimeout, cfg.leaseDuration, cfg.heartbeatInterval)
 
 	pool.Register("report_generation", func(
 		ctx context.Context,
@@ -170,6 +314,15 @@ func run() error {
 		}
 	}()
 
+	if limiter, ok := store.(storage.QueueLimitStore); ok {
+		limiter.SetMaxQueued(cfg.maxQueuedJobs)
+	}
+	if limiter, ok := store.(storage.PayloadLimitStore); ok {
+		limiter.SetMaxPayloadBytes(cfg.maxRequestBytes)
+	}
+	stopRetention := startRetentionMaintenance(store, cfg.retentionDays)
+	defer stopRetention()
+
 	slog.Info(
 		"database initialized",
 		"backend", backend,
@@ -197,7 +350,7 @@ func buildAPIHandler(
 	token string,
 	metricsHandler http.Handler,
 ) http.Handler {
-	server := &Server{store: store}
+	server := &Server{store: store, maxRequestBytes: configuredMaxRequestBytes()}
 
 	// Public endpoints.
 	protectedMux := http.NewServeMux()
@@ -205,6 +358,7 @@ func buildAPIHandler(
 	protectedMux.HandleFunc("POST /v1/jobs", server.createJob)
 	protectedMux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
 	protectedMux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
+	protectedMux.HandleFunc("GET /v1/jobs/dead/page", server.listDeadJobsPage)
 	protectedMux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
 	protectedMux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
 
@@ -313,7 +467,7 @@ func runCombinedProcess(
 	store storage.JobStore,
 	cfg runtimeConfig,
 ) (bool, error) {
-	pool := newWorkerPool(store)
+	pool := newWorkerPool(store, cfg)
 
 	handler := buildAPIHandler(
 		store,
@@ -331,7 +485,7 @@ func runCombinedProcess(
 
 	go func() {
 		defer close(workerDone)
-		pool.Run(workerCtx)
+		pool.RunWithDrain(workerCtx)
 	}()
 
 	ctx, stopSignals := signalContext()
@@ -372,7 +526,7 @@ func runCombinedProcess(
 
 	if err := waitForWorkerShutdown(
 		workerDone,
-		shutdownTimeout,
+		cfg.workerDrainTimeout,
 	); err != nil {
 		shutdownErrors = append(shutdownErrors, err)
 		return false, errors.Join(shutdownErrors...)
@@ -387,7 +541,7 @@ func runWorkerProcess(
 	store storage.JobStore,
 	cfg runtimeConfig,
 ) (bool, error) {
-	pool := newWorkerPool(store)
+	pool := newWorkerPool(store, cfg)
 
 	metricsMux := http.NewServeMux()
 
@@ -404,6 +558,12 @@ func runWorkerProcess(
 	metricsMux.HandleFunc(
 		"GET /readyz",
 		func(w http.ResponseWriter, r *http.Request) {
+			if !pool.Ready() {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"status": "not_ready", "service": "nexus-worker", "reason": "worker_pool_not_running",
+				})
+				return
+			}
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			defer cancel()
 
@@ -442,7 +602,7 @@ func runWorkerProcess(
 
 	go func() {
 		defer close(workerDone)
-		pool.Run(workerCtx)
+		pool.RunWithDrain(workerCtx)
 	}()
 
 	ctx, stopSignals := signalContext()
@@ -485,7 +645,7 @@ func runWorkerProcess(
 
 	if err := waitForWorkerShutdown(
 		workerDone,
-		shutdownTimeout,
+		cfg.workerDrainTimeout,
 	); err != nil {
 		shutdownErrors = append(shutdownErrors, err)
 		return false, errors.Join(shutdownErrors...)

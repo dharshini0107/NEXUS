@@ -13,6 +13,9 @@ func setRuntimeTestDefaults(t *testing.T) {
 	t.Setenv("NEXUS_API_TOKEN", testAPIToken)
 	t.Setenv("NEXUS_ADDR", "")
 	t.Setenv("NEXUS_METRICS_ADDR", "")
+	for _, name := range []string{"NEXUS_WORKER_CONCURRENCY", "NEXUS_MAX_REQUEST_BYTES", "NEXUS_TERMINAL_RETENTION_DAYS", "NEXUS_MAX_QUEUED_JOBS", "NEXUS_DB_MAX_OPEN_CONNS", "NEXUS_DB_MAX_IDLE_CONNS", "NEXUS_WORKER_POLL_INTERVAL", "NEXUS_JOB_TIMEOUT", "NEXUS_LEASE_DURATION", "NEXUS_HEARTBEAT_INTERVAL", "NEXUS_WORKER_DRAIN_TIMEOUT"} {
+		t.Setenv(name, "")
+	}
 }
 
 func TestLoadRuntimeConfigDefaultsToAll(t *testing.T) {
@@ -83,5 +86,39 @@ func TestLoadRuntimeConfigAcceptsSplitRoleConfiguration(t *testing.T) {
 				t.Error("databaseURL is empty")
 			}
 		})
+	}
+}
+
+func TestLoadRuntimeConfigRejectsInvalidResourceSettings(t *testing.T) {
+	setRuntimeTestDefaults(t)
+	t.Setenv("NEXUS_WORKER_CONCURRENCY", "0")
+	if _, err := loadRuntimeConfig(); err == nil {
+		t.Fatal("expected invalid concurrency to be rejected")
+	}
+	setRuntimeTestDefaults(t)
+	t.Setenv("NEXUS_HEARTBEAT_INTERVAL", "30s")
+	if _, err := loadRuntimeConfig(); err == nil {
+		t.Fatal("expected heartbeat >= lease to be rejected")
+	}
+	setRuntimeTestDefaults(t)
+	t.Setenv("NEXUS_DB_MAX_IDLE_CONNS", "21")
+	if _, err := loadRuntimeConfig(); err == nil {
+		t.Fatal("expected idle connections above open limit to be rejected")
+	}
+}
+
+func TestLoadRuntimeConfigLoadsResourceSettings(t *testing.T) {
+	setRuntimeTestDefaults(t)
+	t.Setenv("NEXUS_WORKER_CONCURRENCY", "8")
+	t.Setenv("NEXUS_MAX_QUEUED_JOBS", "500")
+	t.Setenv("NEXUS_TERMINAL_RETENTION_DAYS", "30")
+	t.Setenv("NEXUS_DB_MAX_OPEN_CONNS", "40")
+	t.Setenv("NEXUS_DB_MAX_IDLE_CONNS", "10")
+	cfg, err := loadRuntimeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.workerConcurrency != 8 || cfg.maxQueuedJobs != 500 || cfg.retentionDays != 30 || cfg.dbMaxOpen != 40 || cfg.dbMaxIdle != 10 {
+		t.Fatalf("resource configuration not loaded: %+v", cfg)
 	}
 }

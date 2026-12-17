@@ -198,24 +198,24 @@ func TestPostgresIdempotency(t *testing.T) {
 		MaxAttempts: 3,
 	}
 
-	first, replayed, err := store.CreateIdempotent(
+	first, created, err := store.CreateIdempotent(
 		ctx, job, key, fingerprint, true,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if replayed {
-		t.Fatal("first request must not be a replay")
+	if !created {
+		t.Fatal("first request must be marked as created")
 	}
 
-	second, replayed, err := store.CreateIdempotent(
+	second, created, err := store.CreateIdempotent(
 		ctx, job, key, fingerprint, true,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !replayed {
-		t.Fatal("second request should be a replay")
+	if created {
+		t.Fatal("second request should not be marked as created")
 	}
 	if first.ID != second.ID {
 		t.Fatalf("expected same ID, got %s and %s", first.ID, second.ID)
@@ -357,24 +357,24 @@ func TestPostgresIdempotencyImmediateJob(t *testing.T) {
 		Status:  "queued",
 	}
 
-	first, replayed, err := store.CreateIdempotent(
+	first, created, err := store.CreateIdempotent(
 		ctx, job, prefix+"immediate-key", "hash-immediate", true,
 	)
 	if err != nil {
 		t.Fatalf("immediate job creation failed: %v", err)
 	}
-	if replayed {
-		t.Fatal("first request unexpectedly replayed")
+	if !created {
+		t.Fatal("first request was not marked as created")
 	}
 
-	second, replayed, err := store.CreateIdempotent(
+	second, created, err := store.CreateIdempotent(
 		ctx, job, prefix+"immediate-key", "hash-immediate", true,
 	)
 	if err != nil {
 		t.Fatalf("immediate job replay failed: %v", err)
 	}
-	if !replayed {
-		t.Fatal("expected replay on second request")
+	if created {
+		t.Fatal("second request was incorrectly marked as created")
 	}
 	if first.ID != second.ID {
 		t.Fatalf("job IDs differ: %s != %s", first.ID, second.ID)
@@ -789,5 +789,125 @@ func TestPostgresExpiredLeaseAtMaxAttemptsMovesJobToDead(t *testing.T) {
 	}
 	if saved.WorkerID != "" {
 		t.Fatalf("expected cleared worker ID, got %q", saved.WorkerID)
+	}
+}
+
+func TestPostgresQueueCapacityRejectsNewJobs(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	store.SetMaxQueued(1)
+	createPostgresTestJob(t, store, prefix+"capacity-one", 3)
+	err := store.Create(context.Background(), jobs.Job{
+		ID: prefix + "capacity-two", Type: "integration_test",
+		Payload: json.RawMessage(`{}`), Status: "queued", MaxAttempts: 3,
+	})
+	if !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("second create error = %v, want ErrQueueFull", err)
+	}
+}
+
+func TestPostgresPurgeTerminalBefore(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-48 * time.Hour)
+	for _, status := range []string{"completed", "dead", "cancelled", "queued"} {
+		id := prefix + status
+		createPostgresTestJob(t, store, id, 3)
+		if _, err := store.db.ExecContext(ctx,
+			`UPDATE jobs SET status = $1, created_at = $2 WHERE id = $3`,
+			status, old, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := store.PurgeTerminalBefore(ctx, time.Now().UTC().Add(-24*time.Hour), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted %d rows, want 2", n)
+	}
+	var remaining int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE left(id, length($1)) = $1`, prefix).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 2 {
+		t.Fatalf("remaining rows = %d, want 2", remaining)
+	}
+}
+
+func TestPostgresListDeadPageUsesStableCursor(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	ctx := context.Background()
+	created := time.Now().UTC().Add(-time.Hour)
+	for _, suffix := range []string{"a", "b", "c"} {
+		id := prefix + "dead-page-" + suffix
+		createPostgresTestJob(t, store, id, 1)
+		if _, err := store.db.ExecContext(ctx,
+			`UPDATE jobs SET status = 'dead', created_at = $1 WHERE id = $2`, created, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := store.ListDeadPage(ctx, 2, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 2 {
+		t.Fatalf("first page length = %d, want 2", len(first))
+	}
+	last := first[len(first)-1]
+	second, err := store.ListDeadPage(ctx, 2, &last.CreatedAt, last.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("second page length = %d, want 1", len(second))
+	}
+	if second[0].ID == first[0].ID || second[0].ID == first[1].ID {
+		t.Fatal("cursor repeated an item from the first page")
+	}
+}
+
+func TestPostgresRetentionUsesTerminalTransitionTime(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	id := prefix + "old-created-recently-completed"
+	_, err := store.db.ExecContext(ctx, `INSERT INTO jobs (id,type,payload,status,created_at,terminal_at,attempt,max_attempts,scheduled_at) VALUES ($1, 'test', '{}'::jsonb, 'completed', $2, $3, 1, 3, $4)`, id, now.Add(-90*24*time.Hour), now.Add(-time.Hour), now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := store.PurgeTerminalBefore(ctx, now.Add(-30*24*time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 0 {
+		t.Fatalf("deleted %d recently completed job(s), want 0", deleted)
+	}
+	deleted, err = store.PurgeTerminalBefore(ctx, now.Add(0), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted %d old terminal job(s), want 1", deleted)
+	}
+}
+
+func TestPostgresCompleteRecordsTerminalTransitionTime(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	ctx := context.Background()
+	id := prefix + "terminal-transition"
+	createPostgresTestJob(t, store, id, 2)
+	claimed, err := store.ClaimNext(ctx, "terminal-time-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, claimed.ID, claimed.WorkerID, claimed.FencingToken, []byte(`{"ok":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := store.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.TerminalAt.IsZero() {
+		t.Fatal("terminal_at was not recorded on completion")
 	}
 }

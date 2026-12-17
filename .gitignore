@@ -18,3 +18,7 @@ coverage.out
 
 # Docker
 *.log
+# Local database files
+*.db
+*.db-shm
+*.db-wal

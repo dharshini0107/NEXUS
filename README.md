@@ -87,6 +87,17 @@ The application listens on port `8080` by default.
 | `NEXUS_API_TOKEN` | Bearer authentication token; minimum 32 bytes | Required |
 | `NEXUS_ADDR` | API listen address | `:8080` |
 | `NEXUS_METRICS_ADDR` | Worker metrics listen address | `:9091` |
+| `NEXUS_WORKER_CONCURRENCY` | Worker goroutine count (1–256) | `3` |
+| `NEXUS_MAX_REQUEST_BYTES` | Maximum create-job HTTP request body (1 KiB–10 MiB) | `65536` |
+| `NEXUS_MAX_QUEUED_JOBS` | Maximum queued jobs; `0` disables the cap | `0` |
+| `NEXUS_TERMINAL_RETENTION_DAYS` | Delete completed/dead/cancelled jobs older than this many days; `0` disables cleanup | `0` |
+| `NEXUS_WORKER_POLL_INTERVAL` | Idle worker polling interval | `500ms` |
+| `NEXUS_JOB_TIMEOUT` | Maximum handler execution time | `30s` |
+| `NEXUS_LEASE_DURATION` | Job ownership lease duration | `30s` |
+| `NEXUS_HEARTBEAT_INTERVAL` | Worker lease heartbeat interval; must be shorter than lease | `10s` |
+| `NEXUS_WORKER_DRAIN_TIMEOUT` | Maximum wait for active jobs during graceful worker shutdown | `40s` |
+| `NEXUS_DB_MAX_OPEN_CONNS` | PostgreSQL maximum open connections (1–500) | `20` |
+| `NEXUS_DB_MAX_IDLE_CONNS` | PostgreSQL maximum idle connections; cannot exceed open limit | `5` |
 
 Split API and worker roles require `NEXUS_DATABASE_URL`.
 
@@ -282,3 +293,22 @@ architecture.
 
 Performance measurements are local benchmark results and should
 not be interpreted as production capacity guarantees.
+
+
+## Resource safety and retention
+
+`NEXUS_MAX_QUEUED_JOBS` applies atomically to new queued-job admissions in the storage layer. PostgreSQL uses a transaction-scoped advisory lock so concurrent API replicas share the same admission limit. All API replicas must use the same `NEXUS_MAX_QUEUED_JOBS` value. Idempotent replays remain available when the queue is full. A full queue returns HTTP `503`; callers should retry with backoff. The limit counts scheduled jobs as queued.
+
+`NEXUS_MAX_REQUEST_BYTES` bounds the entire job-creation request body. `NEXUS_WORKER_CONCURRENCY` controls the worker pool size. Worker timing values are configurable; keep the heartbeat interval comfortably below the lease duration. On shutdown, the runtime stops new claims and lets active handlers finish or hit their job timeout, bounded by `NEXUS_WORKER_DRAIN_TIMEOUT`. Handlers should honor their context deadline.
+
+The original `GET /v1/jobs/dead` endpoint remains unchanged. `GET /v1/jobs/dead/page?limit=50` adds keyset pagination and returns `items` plus `next_cursor`; pass the cursor back as `?cursor=...` to fetch the next page. The maximum page size is 100.
+
+Terminal retention is disabled by default. When enabled, a background task deletes up to 1,000 terminal jobs per batch, then repeats hourly. Retention age is measured from `terminal_at`, the time the job entered a terminal state (completed, dead, or cancelled), not from creation time. Retried jobs clear this timestamp until they become terminal again. Existing terminal rows from older schemas have an unknown terminal time and are deliberately retained rather than assigned an unsafe guessed timestamp. Export/archive records before enabling deletion if audit history is required. Cleanup runs in each application process; concurrent cleanup attempts are safe but may result in one process finding no rows to delete.
+
+### Operational recovery
+
+- **Queue returns 503:** inspect queue depth and worker availability; scale workers or raise the queue limit only after checking database capacity. Retry clients with exponential backoff and jitter.
+- **Database unavailable:** `/healthz` remains a process liveness check; `/readyz` reports storage readiness. Restore PostgreSQL and allow workers to resume bounded claim retries.
+- **Worker interrupted:** running jobs remain protected by leases. A replacement worker reclaims expired work; handlers should be idempotent because execution is at-least-once.
+- **Retention enabled accidentally:** stop all NEXUS processes immediately. Deleted terminal rows are not recoverable from NEXUS; restore from database backup if needed.
+- **Graceful shutdown timeout:** investigate handlers that ignore context cancellation or exceed the configured job timeout. Do not assume a timed-out handler was safely stopped; lease recovery and fencing protect storage state, not external side effects.

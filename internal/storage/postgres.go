@@ -14,7 +14,9 @@ import (
 )
 
 type PostgresStore struct {
-	db *sql.DB
+	db              *sql.DB
+	maxQueued       int64
+	maxPayloadBytes int64
 }
 
 var _ JobStore = (*PostgresStore)(nil)
@@ -23,7 +25,9 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func OpenPostgres(dsn string) (*PostgresStore, error) {
+func OpenPostgres(dsn string) (*PostgresStore, error) { return OpenPostgresWithPool(dsn, 20, 5) }
+
+func OpenPostgresWithPool(dsn string, maxOpen, maxIdle int) (*PostgresStore, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return nil, errors.New("postgres DSN is required")
 	}
@@ -33,8 +37,17 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(5)
+	if maxOpen < 1 {
+		maxOpen = 1
+	}
+	if maxIdle < 0 {
+		maxIdle = 0
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 
@@ -53,6 +66,7 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 			payload JSONB NOT NULL,
 			status TEXT NOT NULL,
 			created_at TIMESTAMPTZ NOT NULL,
+			terminal_at TIMESTAMPTZ,
 			worker_id TEXT,
 			result JSONB,
 			error TEXT,
@@ -64,12 +78,15 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 			idempotency_key TEXT UNIQUE,
 			request_hash TEXT
 		)`,
+		`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS terminal_at TIMESTAMPTZ`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_claim
 		 ON jobs (status, scheduled_at, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_expired_lease
 		 ON jobs (lease_until) WHERE status = 'running'`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_dead
 		 ON jobs (created_at DESC) WHERE status = 'dead'`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_terminal_at_retention
+		 ON jobs (status, terminal_at) WHERE status IN ('completed', 'dead', 'cancelled')`,
 	}
 
 	for _, statement := range statements {
@@ -107,6 +124,7 @@ func scanPostgresJob(row rowScanner) (jobs.Job, error) {
 	var workerID, jobError sql.NullString
 	var leaseUntil sql.NullInt64
 	var createdAt time.Time
+	var terminalAt sql.NullTime
 	var scheduledAt int64
 
 	err := row.Scan(
@@ -115,6 +133,7 @@ func scanPostgresJob(row rowScanner) (jobs.Job, error) {
 		&payload,
 		&job.Status,
 		&createdAt,
+		&terminalAt,
 		&workerID,
 		&result,
 		&jobError,
@@ -143,43 +162,109 @@ func scanPostgresJob(row rowScanner) (jobs.Job, error) {
 	}
 
 	job.CreatedAt = createdAt
+	if terminalAt.Valid {
+		job.TerminalAt = terminalAt.Time
+	}
 	job.ScheduledAt = time.UnixMilli(scheduledAt)
 
 	return job, nil
 }
 
 const postgresJobColumns = `
-id, type, payload, status, created_at, worker_id,
+id, type, payload, status, created_at, terminal_at, worker_id,
 result, error, lease_until, fencing_token, attempt,
 max_attempts, scheduled_at
 `
 
-func (s *PostgresStore) Create(ctx context.Context, job jobs.Job) error {
-	job = prepareJob(job)
+func (s *PostgresStore) SetMaxPayloadBytes(limit int64) {
+	if limit < 1 {
+		limit = 64 * 1024
+	}
+	s.maxPayloadBytes = limit
+}
 
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO jobs (
-	id, type, payload, status, created_at, worker_id,
-	result, error, lease_until, fencing_token, attempt,
-	max_attempts, scheduled_at
-) VALUES (
-	$1, $2, $3, $4, $5, NULL,
-	NULL, NULL, NULL, $6, $7, $8, $9
-)`,
-		job.ID,
-		job.Type,
-		[]byte(job.Payload),
-		job.Status,
-		job.CreatedAt,
-		job.FencingToken,
-		job.Attempt,
-		job.MaxAttempts,
-		job.ScheduledAt.UnixMilli(),
-	)
+func (s *PostgresStore) validatePayload(job jobs.Job) error {
+	limit := s.maxPayloadBytes
+	if limit <= 0 {
+		limit = 64 * 1024
+	}
+	if int64(len(job.Payload)) > limit {
+		return ErrPayloadTooLarge
+	}
+	if !json.Valid(job.Payload) {
+		return errors.New("job payload must be valid JSON")
+	}
+	return nil
+}
+
+func (s *PostgresStore) SetMaxQueued(limit int64) {
+	if limit < 0 {
+		limit = 0
+	}
+	s.maxQueued = limit
+}
+
+func (s *PostgresStore) lockAdmission(ctx context.Context, tx *sql.Tx) error {
+	if s.maxQueued <= 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(731942018)`); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *PostgresStore) checkQueueCapacity(ctx context.Context, tx *sql.Tx) error {
+	if s.maxQueued <= 0 {
+		return nil
+	}
+	var queued int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'queued'`).Scan(&queued); err != nil {
+		return err
+	}
+	if queued >= s.maxQueued {
+		return ErrQueueFull
+	}
+	return nil
+}
+
+func (s *PostgresStore) checkQueueCapacityAfterInsert(ctx context.Context, tx *sql.Tx) error {
+	if s.maxQueued <= 0 {
+		return nil
+	}
+	var queued int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'queued'`).Scan(&queued); err != nil {
+		return err
+	}
+	if queued > s.maxQueued {
+		return ErrQueueFull
+	}
+	return nil
+}
+
+func (s *PostgresStore) Create(ctx context.Context, job jobs.Job) error {
+	if err := s.validatePayload(job); err != nil {
+		return err
+	}
+	job = prepareJob(job)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.lockAdmission(ctx, tx); err != nil {
+		return err
+	}
+	if job.Status == "queued" {
+		if err := s.checkQueueCapacity(ctx, tx); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO jobs (id,type,payload,status,created_at,terminal_at,worker_id,result,error,lease_until,fencing_token,attempt,max_attempts,scheduled_at) VALUES ($1,$2,$3,$4,$5,NULL,NULL,NULL,NULL,NULL,$6,$7,$8,$9)`, job.ID, job.Type, []byte(job.Payload), job.Status, job.CreatedAt, job.FencingToken, job.Attempt, job.MaxAttempts, job.ScheduledAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("insert job: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *PostgresStore) CreateIdempotent(
@@ -188,6 +273,9 @@ func (s *PostgresStore) CreateIdempotent(
 	key, fingerprint string,
 	validateSchedule bool,
 ) (jobs.Job, bool, error) {
+	if err := s.validatePayload(job); err != nil {
+		return jobs.Job{}, false, err
+	}
 	requestedScheduledAt := job.ScheduledAt
 	scheduleWasProvided := !requestedScheduledAt.IsZero()
 
@@ -198,15 +286,18 @@ func (s *PostgresStore) CreateIdempotent(
 		return jobs.Job{}, false, err
 	}
 	defer tx.Rollback()
+	if err := s.lockAdmission(ctx, tx); err != nil {
+		return jobs.Job{}, false, err
+	}
 
 	result, err := tx.ExecContext(ctx, `
 INSERT INTO jobs (
-	id, type, payload, status, created_at, worker_id,
+	id, type, payload, status, created_at, terminal_at, worker_id,
 	result, error, lease_until, fencing_token, attempt,
 	max_attempts, scheduled_at, idempotency_key, request_hash
 ) VALUES (
 	$1, $2, $3, $4, $5, NULL,
-	NULL, NULL, NULL, $6, $7, $8, $9, $10, $11
+	NULL, NULL, NULL, NULL, $6, $7, $8, $9, $10, $11
 )
 ON CONFLICT (idempotency_key) DO NOTHING`,
 		job.ID,
@@ -231,6 +322,11 @@ ON CONFLICT (idempotency_key) DO NOTHING`,
 	}
 
 	if inserted == 1 {
+		if job.Status == "queued" {
+			if err := s.checkQueueCapacityAfterInsert(ctx, tx); err != nil {
+				return jobs.Job{}, false, err
+			}
+		}
 		if validateSchedule &&
 			scheduleWasProvided &&
 			requestedScheduledAt.Before(time.Now()) {
@@ -239,7 +335,7 @@ ON CONFLICT (idempotency_key) DO NOTHING`,
 		if err := tx.Commit(); err != nil {
 			return jobs.Job{}, false, err
 		}
-		return job, false, nil
+		return job, true, nil
 	}
 
 	var existingID, existingHash string
@@ -263,7 +359,7 @@ WHERE idempotency_key = $1`, key).Scan(&existingID, &existingHash)
 	if err != nil {
 		return jobs.Job{}, false, err
 	}
-	return existing, true, nil
+	return existing, false, nil
 }
 
 func (s *PostgresStore) Get(ctx context.Context, id string) (jobs.Job, error) {
@@ -304,6 +400,7 @@ func (s *PostgresStore) ClaimNext(
 	_, err = tx.ExecContext(ctx, `
 UPDATE jobs
 SET status = 'dead',
+    terminal_at = COALESCE(terminal_at, clock_timestamp()),
     worker_id = NULL,
     lease_until = NULL,
     error = COALESCE(error, 'maximum attempts exceeded after lease expiry')
@@ -419,6 +516,7 @@ func (s *PostgresStore) Complete(
 	result, err := s.db.ExecContext(ctx, `
 UPDATE jobs
 SET status = 'completed',
+    terminal_at = clock_timestamp(),
     result = $1,
     error = NULL,
     worker_id = NULL,
@@ -460,6 +558,7 @@ SET status = CASE
         WHEN attempt < max_attempts THEN 'queued'
         ELSE 'dead'
     END,
+    terminal_at = CASE WHEN attempt < max_attempts THEN NULL ELSE clock_timestamp() END,
     error = $1,
     worker_id = NULL,
     lease_until = NULL,
@@ -498,6 +597,7 @@ func (s *PostgresStore) Cancel(ctx context.Context, id string) error {
 	result, err := s.db.ExecContext(ctx, `
 UPDATE jobs
 SET status = 'cancelled',
+    terminal_at = clock_timestamp(),
     worker_id = NULL,
     lease_until = NULL
 WHERE id = $1
@@ -564,6 +664,7 @@ func (s *PostgresStore) RetryDead(ctx context.Context, id string) error {
 	result, err := s.db.ExecContext(ctx, `
 UPDATE jobs
 SET status = 'queued',
+    terminal_at = NULL,
     attempt = 0,
     error = NULL,
     worker_id = NULL,
@@ -629,4 +730,54 @@ FROM jobs`, now).Scan(
 			float64(now-oldest.Int64) / 1000
 	}
 	return stats, nil
+}
+
+// PurgeTerminalBefore removes a bounded batch of terminal jobs older than cutoff, measured from terminal transition time. Legacy terminal rows with unknown terminal_at are retained.
+func (s *PostgresStore) PurgeTerminalBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 1000
+	}
+	result, err := s.db.ExecContext(ctx, `
+		DELETE FROM jobs WHERE id IN (
+			SELECT id FROM jobs
+			WHERE status IN ('completed', 'dead', 'cancelled')
+			AND terminal_at IS NOT NULL
+		    AND terminal_at < $1 ORDER BY terminal_at LIMIT $2
+		)`, cutoff.UTC(), limit)
+	if err != nil {
+		return 0, fmt.Errorf("purge terminal jobs: %w", err)
+	}
+	return result.RowsAffected()
+}
+
+// ListDeadPage returns dead jobs in descending creation order using a stable keyset cursor.
+func (s *PostgresStore) ListDeadPage(ctx context.Context, limit int, beforeCreatedAt *time.Time, beforeID string) ([]jobs.Job, error) {
+	if limit <= 0 || limit > 101 {
+		limit = 50
+	}
+	query := `SELECT ` + postgresJobColumns + ` FROM jobs WHERE status = 'dead'`
+	args := []any{}
+	if beforeCreatedAt != nil {
+		query += ` AND (created_at, id) < ($1, $2)`
+		args = append(args, beforeCreatedAt.UTC(), beforeID)
+	}
+	query += fmt.Sprintf(` ORDER BY created_at DESC, id DESC LIMIT $%d`, len(args)+1)
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list dead job page: %w", err)
+	}
+	defer rows.Close()
+	result := make([]jobs.Job, 0, limit)
+	for rows.Next() {
+		job, err := scanPostgresJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

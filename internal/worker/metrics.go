@@ -36,6 +36,8 @@ type MetricsSnapshot struct {
 	ExecutionCount      int64
 }
 
+func (p *Pool) Ready() bool { return p.metrics.activeWorkers.Load() > 0 }
+
 func (p *Pool) Metrics() MetricsSnapshot {
 	return MetricsSnapshot{
 		ActiveWorkers:       p.metrics.activeWorkers.Load(),
@@ -88,6 +90,12 @@ func (p *Pool) MetricsHandler() http.Handler {
 			"Whether queue metrics were successfully retrieved from storage.",
 			available,
 		)
+
+		ready := int64(0)
+		if m.ActiveWorkers > 0 {
+			ready = 1
+		}
+		writeGauge("nexus_worker_pool_ready", "Whether at least one worker goroutine is running.", ready)
 
 		writeGauge("nexus_active_workers",
 			"Number of worker goroutines currently running.", m.ActiveWorkers)

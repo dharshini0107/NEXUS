@@ -16,6 +16,8 @@ var (
 	ErrNotRetryable        = errors.New("job is not eligible for retry")
 	ErrIdempotencyConflict = errors.New("idempotency key reused with different request")
 	ErrScheduledInPast     = errors.New("scheduled time is in the past")
+	ErrQueueFull           = errors.New("queued job capacity reached")
+	ErrPayloadTooLarge     = errors.New("job payload exceeds configured limit")
 )
 
 type QueueStats struct {
@@ -46,4 +48,21 @@ type JobStore interface {
 	RetryDead(ctx context.Context, id string) error
 	Cancel(ctx context.Context, id string) error
 	QueueStats(ctx context.Context) (QueueStats, error)
+}
+
+// LifecycleStore exposes bounded cleanup for terminal jobs. Implementations
+// must delete only terminal records older than the supplied cutoff.
+type LifecycleStore interface {
+	PurgeTerminalBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error)
+}
+
+// QueueLimitStore configures an admission limit for queued jobs. A zero limit disables the cap.
+type QueueLimitStore interface{ SetMaxQueued(int64) }
+
+// PayloadLimitStore configures the maximum serialized job payload size.
+type PayloadLimitStore interface{ SetMaxPayloadBytes(int64) }
+
+// DeadPageStore provides stable keyset pagination over dead-letter jobs.
+type DeadPageStore interface {
+	ListDeadPage(ctx context.Context, limit int, beforeCreatedAt *time.Time, beforeID string) ([]jobs.Job, error)
 }

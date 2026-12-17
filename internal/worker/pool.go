@@ -66,12 +66,34 @@ func NewPool(store storage.JobStore, concurrency int) *Pool {
 	}
 }
 
+// ConfigureTiming overrides worker timing values. Non-positive values are ignored.
+func (p *Pool) ConfigureTiming(poll, jobTimeout, lease, heartbeat time.Duration) {
+	if poll > 0 {
+		p.pollInterval = poll
+	}
+	if jobTimeout > 0 {
+		p.jobTimeout = jobTimeout
+	}
+	if lease > 0 {
+		p.leaseDuration = lease
+	}
+	if heartbeat > 0 && heartbeat < lease {
+		p.heartbeatInterval = heartbeat
+	}
+}
+
 func (p *Pool) Register(jobType string, handler Handler) {
 	p.handlers[jobType] = handler
 	slog.Info("job handler registered", "job_type", jobType)
 }
 
-func (p *Pool) Run(ctx context.Context) {
+func (p *Pool) Run(ctx context.Context) { p.run(ctx, false) }
+
+// RunWithDrain stops claiming new jobs after cancellation while allowing
+// already-claimed handlers to finish or reach their configured job timeout.
+func (p *Pool) RunWithDrain(ctx context.Context) { p.run(ctx, true) }
+
+func (p *Pool) run(ctx context.Context, drain bool) {
 	var wg sync.WaitGroup
 
 	slog.Info(
@@ -89,7 +111,7 @@ func (p *Pool) Run(ctx context.Context) {
 
 		go func() {
 			defer wg.Done()
-			p.work(ctx, workerID)
+			p.work(ctx, workerID, drain)
 		}()
 	}
 
@@ -97,7 +119,7 @@ func (p *Pool) Run(ctx context.Context) {
 	slog.Info("worker pool stopped")
 }
 
-func (p *Pool) work(ctx context.Context, workerID string) {
+func (p *Pool) work(ctx context.Context, workerID string, drain bool) {
 	p.metrics.activeWorkers.Add(1)
 	defer p.metrics.activeWorkers.Add(-1)
 
@@ -173,7 +195,7 @@ func (p *Pool) work(ctx context.Context, workerID string) {
 			"fencing_token", job.FencingToken,
 		)
 
-		p.execute(ctx, workerID, job)
+		p.execute(ctx, workerID, job, drain)
 	}
 }
 
@@ -321,7 +343,12 @@ func (p *Pool) execute(
 	ctx context.Context,
 	workerID string,
 	job jobs.Job,
+	drain bool,
 ) {
+	executionCtx := ctx
+	if drain {
+		executionCtx = context.WithoutCancel(ctx)
+	}
 	p.metrics.activeJobs.Add(1)
 	defer p.metrics.activeJobs.Add(-1)
 
@@ -344,7 +371,7 @@ func (p *Pool) execute(
 		)
 
 		err := p.failWithReconciliation(
-			ctx,
+			executionCtx,
 			job.ID,
 			workerID,
 			job.FencingToken,
@@ -364,7 +391,7 @@ func (p *Pool) execute(
 		return
 	}
 
-	jobCtx, cancelJob := context.WithTimeout(ctx, p.jobTimeout)
+	jobCtx, cancelJob := context.WithTimeout(executionCtx, p.jobTimeout)
 	defer cancelJob()
 
 	heartbeatCtx, stopHeartbeat := context.WithCancel(jobCtx)
@@ -454,7 +481,7 @@ func (p *Pool) execute(
 	if executionErr != nil {
 		p.metrics.handlerErrors.Add(1)
 
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !drain {
 			slog.Warn(
 				"job execution interrupted by worker shutdown",
 				append(attrs, "execution_duration", duration.String())...,
@@ -478,7 +505,7 @@ func (p *Pool) execute(
 		}
 
 		err := p.failWithReconciliation(
-			ctx,
+			executionCtx,
 			job.ID,
 			workerID,
 			job.FencingToken,
@@ -510,7 +537,7 @@ func (p *Pool) execute(
 	}
 
 	err := p.completeWithReconciliation(
-		ctx,
+		executionCtx,
 		job.ID,
 		workerID,
 		job.FencingToken,

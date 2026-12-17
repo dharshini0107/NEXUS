@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +22,8 @@ import (
 )
 
 type Server struct {
-	store storage.JobStore
+	store           storage.JobStore
+	maxRequestBytes int64
 }
 
 type CreateJobRequest struct {
@@ -93,7 +96,11 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	maxBytes := s.maxRequestBytes
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	var req CreateJobRequest
 
@@ -101,7 +108,12 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	decoder.DisallowUnknownFields()
 
 	if err := decoder.Decode(&req); err != nil {
-		http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		}
 		return
 	}
 
@@ -183,6 +195,16 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			req.RunAt != nil,
 		)
 
+		if errors.Is(err, storage.ErrPayloadTooLarge) {
+			http.Error(w, "job payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, storage.ErrQueueFull) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "queue capacity reached", http.StatusServiceUnavailable)
+			return
+		}
+
 		if errors.Is(err, storage.ErrScheduledInPast) {
 			http.Error(w, "run_at must not be in the past",
 				http.StatusBadRequest)
@@ -213,6 +235,15 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if err := s.store.Create(r.Context(), job); err != nil {
+			if errors.Is(err, storage.ErrPayloadTooLarge) {
+				http.Error(w, "job payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if errors.Is(err, storage.ErrQueueFull) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "queue capacity reached", http.StatusServiceUnavailable)
+				return
+			}
 			slog.Error("failed to persist job", "error", err)
 			http.Error(w, "could not create job",
 				http.StatusInternalServerError)
@@ -268,6 +299,56 @@ func (s *Server) listDeadJobs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, jobs)
+}
+
+func (s *Server) listDeadJobsPage(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.store.(storage.DeadPageStore)
+	if !ok {
+		http.Error(w, "pagination is unavailable", http.StatusNotImplemented)
+		return
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			http.Error(w, "limit must be between 1 and 100", http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+	var before *time.Time
+	beforeID := ""
+	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+		decoded, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil {
+			http.Error(w, "invalid cursor", http.StatusBadRequest)
+			return
+		}
+		parts := strings.SplitN(string(decoded), "|", 2)
+		if len(parts) != 2 || parts[1] == "" {
+			http.Error(w, "invalid cursor", http.StatusBadRequest)
+			return
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, parts[0])
+		if err != nil {
+			http.Error(w, "invalid cursor", http.StatusBadRequest)
+			return
+		}
+		before = &parsed
+		beforeID = parts[1]
+	}
+	items, err := store.ListDeadPage(r.Context(), limit+1, before, beforeID)
+	if err != nil {
+		http.Error(w, "could not list dead jobs", http.StatusInternalServerError)
+		return
+	}
+	next := ""
+	if len(items) > limit {
+		last := items[limit-1]
+		next = base64.RawURLEncoding.EncodeToString([]byte(last.CreatedAt.UTC().Format(time.RFC3339Nano) + "|" + last.ID))
+		items = items[:limit]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 }
 
 func (s *Server) retryDeadJob(w http.ResponseWriter, r *http.Request) {

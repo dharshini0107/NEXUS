@@ -12,7 +12,9 @@ import (
 )
 
 type SQLiteStore struct {
-	db *sql.DB
+	db              *sql.DB
+	maxQueued       int64
+	maxPayloadBytes int64
 }
 
 func OpenSQLite(path string) (*SQLiteStore, error) {
@@ -38,6 +40,7 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			payload TEXT NOT NULL,
 			status TEXT NOT NULL,
 			created_at TEXT NOT NULL,
+			terminal_at TEXT,
 			worker_id TEXT,
 			result TEXT,
 			error TEXT,
@@ -60,6 +63,7 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		name       string
 		definition string
 	}{
+		{"terminal_at", "TEXT"},
 		{"worker_id", "TEXT"},
 		{"result", "TEXT"},
 		{"error", "TEXT"},
@@ -81,6 +85,8 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 	_, err = db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key
 		ON jobs(idempotency_key);
+		CREATE INDEX IF NOT EXISTS idx_jobs_terminal_at_retention
+		ON jobs(status, terminal_at);
 	`)
 	if err != nil {
 		db.Close()
@@ -134,39 +140,91 @@ func ensureColumn(db *sql.DB, name, definition string) error {
 	return err
 }
 
-func (s *SQLiteStore) Create(ctx context.Context, job jobs.Job) error {
-	now := time.Now()
+func (s *SQLiteStore) SetMaxPayloadBytes(limit int64) {
+	if limit < 1 {
+		limit = 64 * 1024
+	}
+	s.maxPayloadBytes = limit
+}
 
+func (s *SQLiteStore) validatePayload(job jobs.Job) error {
+	limit := s.maxPayloadBytes
+	if limit <= 0 {
+		limit = 64 * 1024
+	}
+	if int64(len(job.Payload)) > limit {
+		return ErrPayloadTooLarge
+	}
+	if !json.Valid(job.Payload) {
+		return errors.New("job payload must be valid JSON")
+	}
+	return nil
+}
+
+func (s *SQLiteStore) SetMaxQueued(limit int64) {
+	if limit < 0 {
+		limit = 0
+	}
+	s.maxQueued = limit
+}
+
+func (s *SQLiteStore) checkQueueCapacity(ctx context.Context, tx *sql.Tx) error {
+	if s.maxQueued <= 0 {
+		return nil
+	}
+	var queued int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'queued'`).Scan(&queued); err != nil {
+		return err
+	}
+	if queued >= s.maxQueued {
+		return ErrQueueFull
+	}
+	return nil
+}
+
+func (s *SQLiteStore) checkQueueCapacityAfterInsert(ctx context.Context, tx *sql.Tx) error {
+	if s.maxQueued <= 0 {
+		return nil
+	}
+	var queued int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'queued'`).Scan(&queued); err != nil {
+		return err
+	}
+	if queued > s.maxQueued {
+		return ErrQueueFull
+	}
+	return nil
+}
+
+func (s *SQLiteStore) Create(ctx context.Context, job jobs.Job) error {
+	if err := s.validatePayload(job); err != nil {
+		return err
+	}
+	now := time.Now()
 	if job.MaxAttempts <= 0 {
 		job.MaxAttempts = 3
 	}
-
 	if job.ScheduledAt.IsZero() {
 		job.ScheduledAt = now
 	}
-
 	if job.CreatedAt.IsZero() {
 		job.CreatedAt = now
 	}
-
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO jobs (
-			id, type, payload, status, created_at,
-			attempt, max_attempts, scheduled_at
-		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		job.ID,
-		job.Type,
-		string(job.Payload),
-		job.Status,
-		job.CreatedAt.UTC().Format(time.RFC3339Nano),
-		job.Attempt,
-		job.MaxAttempts,
-		job.ScheduledAt.UnixMilli(),
-	)
-
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if job.Status == "queued" {
+		if err := s.checkQueueCapacity(ctx, tx); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO jobs (id,type,payload,status,created_at,attempt,max_attempts,scheduled_at) VALUES (?,?,?,?,?,?,?,?)`, job.ID, job.Type, string(job.Payload), job.Status, job.CreatedAt.UTC().Format(time.RFC3339Nano), job.Attempt, job.MaxAttempts, job.ScheduledAt.UnixMilli())
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CreateIdempotent atomically creates a job using an idempotency key.
@@ -179,6 +237,9 @@ func (s *SQLiteStore) CreateIdempotent(
 	fingerprint string,
 	validateSchedule bool,
 ) (jobs.Job, bool, error) {
+	if err := s.validatePayload(job); err != nil {
+		return jobs.Job{}, false, err
+	}
 	now := time.Now()
 
 	if job.MaxAttempts <= 0 {
@@ -198,7 +259,6 @@ func (s *SQLiteStore) CreateIdempotent(
 		return jobs.Job{}, false, err
 	}
 	defer tx.Rollback()
-
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO jobs (
 			id, type, payload, status, created_at,
@@ -229,6 +289,11 @@ func (s *SQLiteStore) CreateIdempotent(
 	}
 
 	if affected == 1 {
+		if job.Status == "queued" {
+			if err := s.checkQueueCapacityAfterInsert(ctx, tx); err != nil {
+				return jobs.Job{}, false, err
+			}
+		}
 		// Validate only newly created jobs. A replay must return
 		// the original job even if its scheduled time has passed.
 		if validateSchedule && job.ScheduledAt.Before(now) {
@@ -273,6 +338,7 @@ func (s *SQLiteStore) CreateIdempotent(
 func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	var job jobs.Job
 	var payload, createdAt string
+	var terminalAt sql.NullString
 	var result, failure sql.NullString
 	var workerID sql.NullString
 	var leaseUntil sql.NullInt64
@@ -280,7 +346,7 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
-			id, type, payload, status, created_at,
+			id, type, payload, status, created_at, terminal_at,
 			result, error, worker_id, lease_until, fencing_token,
 			attempt, max_attempts, scheduled_at
 		FROM jobs
@@ -291,6 +357,7 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		&payload,
 		&job.Status,
 		&createdAt,
+		&terminalAt,
 		&result,
 		&failure,
 		&workerID,
@@ -332,6 +399,12 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		return jobs.Job{}, err
 	}
 
+	if terminalAt.Valid {
+		job.TerminalAt, err = time.Parse(time.RFC3339Nano, terminalAt.String)
+		if err != nil {
+			return jobs.Job{}, err
+		}
+	}
 	return job, nil
 }
 
@@ -360,13 +433,14 @@ func (s *SQLiteStore) ClaimNext(
 	_, err = tx.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = 'dead',
+		    terminal_at = COALESCE(terminal_at, ?),
 		    error = COALESCE(error, 'lease expired; maximum attempts reached'),
 		    worker_id = NULL,
 		    lease_until = NULL
 		WHERE status = 'running'
 		  AND lease_until <= ?
 		  AND attempt >= max_attempts
-	`, now)
+	`, time.Now().UTC().Format(time.RFC3339Nano), now)
 	if err != nil {
 		return jobs.Job{}, err
 	}
@@ -527,6 +601,7 @@ func (s *SQLiteStore) Complete(
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = 'completed',
+		    terminal_at = ?,
 		    result = ?,
 		    error = NULL,
 		    worker_id = NULL,
@@ -536,7 +611,7 @@ func (s *SQLiteStore) Complete(
 		  AND worker_id = ?
 		  AND fencing_token = ?
 		  AND lease_until > ?
-	`, string(result), id, workerID, fencingToken, now)
+	`, time.Now().UTC().Format(time.RFC3339Nano), string(result), id, workerID, fencingToken, now)
 
 	if err != nil {
 		return err
@@ -569,6 +644,7 @@ func (s *SQLiteStore) Fail(
 		        WHEN attempt < max_attempts THEN 'queued'
 		        ELSE 'dead'
 		    END,
+		    terminal_at = CASE WHEN attempt < max_attempts THEN NULL ELSE ? END,
 		    error = ?,
 		    worker_id = NULL,
 		    lease_until = NULL,
@@ -582,7 +658,7 @@ func (s *SQLiteStore) Fail(
 		  AND worker_id = ?
 		  AND fencing_token = ?
 		  AND lease_until > ?
-	`, reason, now, id, workerID, fencingToken, now)
+	`, time.Now().UTC().Format(time.RFC3339Nano), reason, now, id, workerID, fencingToken, now)
 
 	if err != nil {
 		return err
@@ -604,11 +680,12 @@ func (s *SQLiteStore) Cancel(ctx context.Context, id string) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = 'cancelled',
+		    terminal_at = ?,
 		    worker_id = NULL,
 		    lease_until = NULL
 		WHERE id = ?
 		  AND status IN ('queued', 'running')
-	`, id)
+	`, time.Now().UTC().Format(time.RFC3339Nano), id)
 
 	if err != nil {
 		return err
@@ -695,6 +772,7 @@ func (s *SQLiteStore) RetryDead(ctx context.Context, id string) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = 'queued',
+		    terminal_at = NULL,
 		    attempt = 0,
 		    error = NULL,
 		    worker_id = NULL,
@@ -773,4 +851,67 @@ func (s *SQLiteStore) QueueStats(ctx context.Context) (QueueStats, error) {
 
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
+}
+
+// PurgeTerminalBefore removes a bounded batch of terminal jobs older than cutoff, measured from terminal transition time. Legacy terminal rows with unknown terminal_at are retained.
+func (s *SQLiteStore) PurgeTerminalBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 1000
+	}
+	result, err := s.db.ExecContext(ctx, `
+		DELETE FROM jobs WHERE id IN (
+			SELECT id FROM jobs
+			WHERE status IN ('completed', 'dead', 'cancelled')
+			AND terminal_at IS NOT NULL
+		    AND julianday(terminal_at) < julianday(?) ORDER BY terminal_at LIMIT ?
+		)`, cutoff.UTC().Format(time.RFC3339Nano), limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// ListDeadPage returns dead jobs in descending creation order using a stable keyset cursor.
+func (s *SQLiteStore) ListDeadPage(ctx context.Context, limit int, beforeCreatedAt *time.Time, beforeID string) ([]jobs.Job, error) {
+	if limit <= 0 || limit > 101 {
+		limit = 50
+	}
+	query := `SELECT id FROM jobs WHERE status = 'dead'`
+	args := []any{}
+	if beforeCreatedAt != nil {
+		query += ` AND (julianday(created_at) < julianday(?) OR (julianday(created_at) = julianday(?) AND id < ?))`
+		stamp := beforeCreatedAt.UTC().Format(time.RFC3339Nano)
+		args = append(args, stamp, stamp, beforeID)
+	}
+	query += ` ORDER BY julianday(created_at) DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	result := make([]jobs.Job, 0, len(ids))
+	for _, id := range ids {
+		job, err := s.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, job)
+	}
+	return result, nil
 }

@@ -1,15 +1,27 @@
+# Git and editor metadata
 .git
 .github
 .vscode
+
+# Environment secrets
 .env
 .env.*
 !.env.example
 
-data
-bin
-coverage.out
-*.test
+# Local data and database files
+data/
+*.db
+*.db-shm
+*.db-wal
 
+# Build and test artifacts
+bin/
+*.exe
+*.log
+*.test
+coverage.out
+
+# Documentation is not needed in the runtime image
 README.md
-docs
-tests
+docs/
+tests/
