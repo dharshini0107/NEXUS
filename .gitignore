@@ -1,0 +1,24 @@
+# Local database
+data/
+
+# Build output
+bin/
+*.exe
+
+# Go test and coverage files
+*.test
+coverage.out
+
+# IDE settings
+.vscode/
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Docker
+*.log
+# Local database files
+*.db
+*.db-shm
+*.db-wal
