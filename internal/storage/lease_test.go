@@ -126,3 +126,55 @@ func TestHeartbeatRenewsLease(t *testing.T) {
 		t.Fatal("heartbeat did not extend lease")
 	}
 }
+
+func TestExpiredLeaseAtMaxAttemptsMovesJobToDead(t *testing.T) {
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "exhausted-lease.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	job := jobs.Job{
+		ID:          "exhausted-lease-001",
+		Type:        "test",
+		Payload:     []byte(`{}`),
+		Status:      "queued",
+		CreatedAt:   time.Now().UTC(),
+		MaxAttempts: 1,
+	}
+
+	if err := store.Create(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := store.ClaimNext(ctx, "crashed-worker", 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(time.Until(time.UnixMilli(first.LeaseUntil)) + 50*time.Millisecond)
+
+	_, err = store.ClaimNext(ctx, "recovery-worker", time.Second)
+	if !errors.Is(err, ErrNoJobs) {
+		t.Fatalf("expected ErrNoJobs after exhausting attempts, got %v", err)
+	}
+
+	saved, err := store.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if saved.Status != "dead" {
+		t.Fatalf("expected dead after lease expiry, got %s", saved.Status)
+	}
+	if saved.Attempt != 1 {
+		t.Fatalf("expected 1 attempt, got %d", saved.Attempt)
+	}
+	if saved.LeaseUntil != 0 {
+		t.Fatalf("expected cleared lease, got %d", saved.LeaseUntil)
+	}
+	if saved.WorkerID != "" {
+		t.Fatalf("expected cleared worker ID, got %q", saved.WorkerID)
+	}
+}

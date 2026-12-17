@@ -304,7 +304,6 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return jobs.Job{}, ErrNotFound
 	}
-
 	if err != nil {
 		return jobs.Job{}, err
 	}
@@ -400,6 +399,10 @@ func (s *SQLiteStore) ClaimNext(
 	)
 
 	if errors.Is(err, sql.ErrNoRows) {
+		if commitErr := tx.Commit(); commitErr != nil {
+			return jobs.Job{}, commitErr
+		}
+
 		return jobs.Job{}, ErrNoJobs
 	}
 

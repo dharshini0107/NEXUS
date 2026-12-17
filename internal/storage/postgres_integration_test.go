@@ -750,3 +750,44 @@ func TestPostgresSeparateProcessCrashRecovery(t *testing.T) {
 		t.Fatalf("expected completed after recovery, got %s", job.Status)
 	}
 }
+
+func TestPostgresExpiredLeaseAtMaxAttemptsMovesJobToDead(t *testing.T) {
+	store, prefix := newPostgresTestStore(t)
+	ctx := context.Background()
+	id := prefix + "exhausted_lease"
+
+	createPostgresTestJob(t, store, id, 1)
+
+	first, err := store.ClaimNext(ctx, "crashed-worker", 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID != id {
+		t.Fatalf("claimed unexpected job: %s", first.ID)
+	}
+
+	time.Sleep(time.Until(time.UnixMilli(first.LeaseUntil)) + 100*time.Millisecond)
+
+	_, err = store.ClaimNext(ctx, "recovery-worker", time.Second)
+	if !errors.Is(err, ErrNoJobs) {
+		t.Fatalf("expected ErrNoJobs after exhausting attempts, got %v", err)
+	}
+
+	saved, err := store.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if saved.Status != "dead" {
+		t.Fatalf("expected dead after lease expiry, got %s", saved.Status)
+	}
+	if saved.Attempt != 1 {
+		t.Fatalf("expected 1 attempt, got %d", saved.Attempt)
+	}
+	if saved.LeaseUntil != 0 {
+		t.Fatalf("expected cleared lease, got %d", saved.LeaseUntil)
+	}
+	if saved.WorkerID != "" {
+		t.Fatalf("expected cleared worker ID, got %q", saved.WorkerID)
+	}
+}

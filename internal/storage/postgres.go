@@ -330,6 +330,9 @@ LIMIT 1
 FOR UPDATE SKIP LOCKED`))
 
 	if errors.Is(err, sql.ErrNoRows) {
+		if commitErr := tx.Commit(); commitErr != nil {
+			return jobs.Job{}, fmt.Errorf("commit expired-job cleanup: %w", commitErr)
+		}
 		return jobs.Job{}, ErrNoJobs
 	}
 	if err != nil {
