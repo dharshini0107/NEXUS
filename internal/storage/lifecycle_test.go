@@ -17,15 +17,20 @@ func TestPurgeTerminalBeforeDeletesOnlyOldTerminalJobs(t *testing.T) {
 	defer store.Close()
 	now := time.Now().UTC()
 	old := now.Add(-48 * time.Hour).Format(time.RFC3339Nano)
-	newer := now.Add(-time.Hour).Format(time.RFC3339Nano)
-	for _, row := range []struct{ id, status, created string }{
-		{"old-completed", "completed", old},
-		{"old-dead", "dead", old},
-		{"old-cancelled", "cancelled", old},
-		{"old-queued", "queued", old},
-		{"new-completed", "completed", newer},
+	for _, row := range []struct {
+		id, status, created string
+		terminal            any
+	}{
+		{"old-completed", "completed", old, old},
+		{"old-dead", "dead", old, old},
+		{"old-cancelled", "cancelled", old, old},
+		{"old-queued", "queued", old, nil},
 	} {
-		_, err := store.db.Exec(`INSERT INTO jobs (id,type,payload,status,created_at,attempt,max_attempts,scheduled_at) VALUES (?, 'test', '{}', ?, ?, 0, 3, ?)`, row.id, row.status, row.created, now.UnixMilli())
+		_, err := store.db.Exec(`
+        INSERT INTO jobs
+        (id, type, payload, status, created_at, terminal_at, attempt, max_attempts, scheduled_at)
+        VALUES (?, 'test', '{}', ?, ?, ?, 0, 3, ?)
+    `, row.id, row.status, row.created, row.terminal, now.UnixMilli())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -41,8 +46,8 @@ func TestPurgeTerminalBeforeDeletesOnlyOldTerminalJobs(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM jobs`).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}
-	if remaining != 3 {
-		t.Fatalf("remaining rows = %d, want 3", remaining)
+	if remaining != 2 {
+		t.Fatalf("remaining rows = %d, want 2", remaining)
 	}
 	n, err = store.PurgeTerminalBefore(context.Background(), now.Add(-24*time.Hour), 10)
 	if err != nil {

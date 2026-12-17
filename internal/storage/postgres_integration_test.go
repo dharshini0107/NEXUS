@@ -809,28 +809,68 @@ func TestPostgresPurgeTerminalBefore(t *testing.T) {
 	store, prefix := newPostgresTestStore(t)
 	ctx := context.Background()
 	old := time.Now().UTC().Add(-48 * time.Hour)
-	for _, status := range []string{"completed", "dead", "cancelled", "queued"} {
+
+	for _, status := range []string{
+		"completed", "dead", "cancelled", "queued",
+	} {
 		id := prefix + status
 		createPostgresTestJob(t, store, id, 3)
-		if _, err := store.db.ExecContext(ctx,
-			`UPDATE jobs SET status = $1, created_at = $2 WHERE id = $3`,
-			status, old, id); err != nil {
+
+		var terminalAt any = old
+		if status == "queued" {
+			terminalAt = nil
+		}
+
+		if _, err := store.db.ExecContext(
+			ctx,
+			`UPDATE jobs
+			 SET status = $1, created_at = $2, terminal_at = $3
+			 WHERE id = $4`,
+			status, old, terminalAt, id,
+		); err != nil {
 			t.Fatal(err)
 		}
 	}
-	n, err := store.PurgeTerminalBefore(ctx, time.Now().UTC().Add(-24*time.Hour), 2)
+
+	deleted, err := store.PurgeTerminalBefore(
+		ctx,
+		time.Now().UTC().Add(-24*time.Hour),
+		2,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 2 {
-		t.Fatalf("deleted %d rows, want 2", n)
+
+	if deleted != 2 {
+		t.Fatalf("deleted %d rows, want bounded batch of 2", deleted)
 	}
+
 	var remaining int
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE left(id, length($1)) = $1`, prefix).Scan(&remaining); err != nil {
+	err = store.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM jobs WHERE left(id, length($1)) = $1`,
+		prefix,
+	).Scan(&remaining)
+	if err != nil {
 		t.Fatal(err)
 	}
+
 	if remaining != 2 {
-		t.Fatalf("remaining rows = %d, want 2", remaining)
+		t.Fatalf("remaining jobs = %d, want 2", remaining)
+	}
+
+	var queued int
+	err = store.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM jobs WHERE id = $1 AND status = 'queued'`,
+		prefix+"queued",
+	).Scan(&queued)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if queued != 1 {
+		t.Fatal("queued job was incorrectly deleted")
 	}
 }
 
