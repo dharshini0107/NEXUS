@@ -21,6 +21,36 @@ The public dashboard provides read-only visibility into job activity and aggrega
 - **Testing:** Go testing, PostgreSQL integration tests, GitHub Actions CI
 - **Frontend:** HTML, CSS, JavaScript
 
+## Public Dashboard
+
+NEXUS includes a public, read-only dashboard for viewing job-processing activity.
+
+### Public endpoints
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/v1/public/overview` | Aggregate job statistics |
+| GET | `/v1/public/jobs` | Recent job records |
+
+The public API exposes an allowlisted set of job metadata rather than internal job payloads or execution details.
+
+### Protected endpoints
+
+Job-management operations and metrics require bearer-token authentication.
+
+| Method | Endpoint | Authentication |
+|---|---|---|
+| GET | `/v1/jobs` | Bearer token |
+| GET | `/v1/jobs/{id}` | Bearer token |
+| GET | `/v1/jobs/dead` | Bearer token |
+| GET | `/v1/jobs/dead/page` | Bearer token |
+| POST | `/v1/jobs` | Bearer token |
+| POST | `/v1/jobs/{id}/retry` | Bearer token |
+| DELETE | `/v1/jobs/{id}` | Bearer token |
+| GET | `/metrics` | Bearer token |
+
+The dashboard does not expose job creation, cancellation, retry, dead-letter management, or metrics controls to public visitors.
+
 ### Key Engineering Concepts
 
 - Durable job persistence
