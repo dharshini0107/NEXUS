@@ -34,6 +34,10 @@ NEXUS includes a public, read-only dashboard for viewing job-processing activity
 
 The public API exposes an allowlisted set of job metadata rather than internal job payloads or execution details.
 
+### Dashboard Preview
+
+![NEXUS Dashboard](image.png)
+
 ### Protected endpoints
 
 Job-management operations and metrics require bearer-token authentication.
