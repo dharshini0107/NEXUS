@@ -375,7 +375,9 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (jobs.Job, error) {
 		return jobs.Job{}, err
 	}
 
-	job.ScheduledAt = time.UnixMilli(scheduledAt)
+	if scheduledAt > 0 {
+		job.ScheduledAt = time.UnixMilli(scheduledAt)
+	}
 	job.Payload = []byte(payload)
 
 	if result.Valid {

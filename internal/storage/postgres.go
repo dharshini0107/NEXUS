@@ -165,7 +165,9 @@ func scanPostgresJob(row rowScanner) (jobs.Job, error) {
 	if terminalAt.Valid {
 		job.TerminalAt = terminalAt.Time
 	}
-	job.ScheduledAt = time.UnixMilli(scheduledAt)
+	if scheduledAt > 0 {
+		job.ScheduledAt = time.UnixMilli(scheduledAt)
+	}
 
 	return job, nil
 }

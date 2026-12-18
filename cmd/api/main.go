@@ -410,6 +410,57 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
+	store, ok := s.store.(storage.JobListStore)
+	if !ok {
+		http.Error(w, "job listing is unavailable", http.StatusNotImplemented)
+		return
+	}
+
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			http.Error(w, "limit must be between 1 and 100", http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+
+	items, err := store.ListJobs(r.Context(), limit)
+	if err != nil {
+		slog.Error("failed to list jobs", "error", err)
+		http.Error(w, "could not list jobs", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+}
+
+func (s *Server) queueStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.store.QueueStats(r.Context())
+	if err != nil {
+		slog.Error("failed to retrieve queue statistics", "error", err)
+		http.Error(w, "could not retrieve queue statistics",
+			http.StatusInternalServerError)
+		return
+	}
+
+	total := stats.Queued + stats.Running + stats.Completed +
+		stats.Dead + stats.Cancelled
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stats": map[string]any{
+			"total":                      total,
+			"queued":                     stats.Queued,
+			"running":                    stats.Running,
+			"completed":                  stats.Completed,
+			"dead":                       stats.Dead,
+			"cancelled":                  stats.Cancelled,
+			"oldest_queued_wait_seconds": stats.OldestQueuedWaitSeconds,
+		},
+	})
+}
 func main() {
 	if err := run(); err != nil {
 		slog.Error("application stopped with an error", "error", err)

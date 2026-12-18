@@ -1,0 +1,175 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0b0d12">
+  <title>NEXUS - Job Orchestration</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="brand-mark">N</div>
+      <p class="eyebrow">JOB ORCHESTRATION PLATFORM</p>
+      <h1>Welcome to NEXUS</h1>
+      <p class="muted">Connect to your NEXUS API to manage jobs and workers.</p>
+      <label for="api-token">API bearer token</label>
+      <input id="api-token" type="password" placeholder="Enter your API token" autocomplete="off">
+      <button id="connect-button" class="primary-button full-width">Connect to NEXUS</button>
+      <p id="login-error" class="error-text"></p>
+      <p class="tiny muted">Your token stays in this browser session. It is not embedded in the application.</p>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark small">N</div>
+        <div><strong>NEXUS</strong><span>CONTROL CENTER</span></div>
+      </div>
+
+      <div class="nav-label">WORKSPACE</div>
+      <nav class="nav">
+        <button class="nav-item active" data-page="overview"><span>O</span> Overview</button>
+        <button class="nav-item" data-page="jobs"><span>J</span> Jobs</button>
+        <button class="nav-item" data-page="dead"><span>!</span> Dead Letter Queue</button>
+        <button class="nav-item" data-page="metrics"><span>M</span> Metrics</button>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="connection"><span class="status-dot"></span><span id="connection-label">Connected</span></div>
+        <button id="disconnect-button" class="disconnect-button">Disconnect</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">NEXUS / CONTROL CENTER</p>
+          <h1 id="page-title">Overview</h1>
+        </div>
+        <div class="top-actions">
+          <span class="live-indicator"><i></i> LIVE</span>
+          <button id="refresh-button" class="icon-button" title="Refresh data">Refresh</button>
+          <div class="avatar">N</div>
+        </div>
+      </header>
+
+      <section id="page-overview" class="page">
+        <div class="welcome-row">
+          <div>
+            <h2>System overview</h2>
+            <p class="muted">Monitor your job processing activity and queue health.</p>
+          </div>
+          <button class="primary-button" data-open-submit>+ Create job</button>
+        </div>
+
+        <div class="stat-grid">
+          <article class="stat-card"><span class="stat-label">TOTAL JOBS</span><strong id="stat-total">-</strong><span class="stat-foot">All recorded jobs</span></article>
+          <article class="stat-card"><span class="stat-label">QUEUED</span><strong id="stat-queued">-</strong><span class="stat-foot">Waiting to run</span></article>
+          <article class="stat-card"><span class="stat-label">RUNNING</span><strong id="stat-running">-</strong><span class="stat-foot">Currently processing</span></article>
+          <article class="stat-card"><span class="stat-label">COMPLETED</span><strong id="stat-completed">-</strong><span class="stat-foot">Successfully finished</span></article>
+          <article class="stat-card"><span class="stat-label">CANCELLED</span><strong id="stat-cancelled">-</strong><span class="stat-foot">Cancelled jobs</span></article>
+          <article class="stat-card"><span class="stat-label">DEAD LETTER</span><strong id="stat-dead">-</strong><span class="stat-foot">Exhausted retries</span></article>
+        </div>
+
+        <section class="panel">
+          <div class="panel-heading">
+            <div><h2>Recent jobs</h2><p class="muted">Latest activity in your job queue.</p></div>
+            <button class="text-button" data-go="jobs">View all jobs -></button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>JOB</th><th>TYPE</th><th>STATUS</th><th>CREATED</th><th>ATTEMPT</th></tr></thead>
+              <tbody id="recent-jobs"><tr><td colspan="5" class="empty-cell">Connect to load jobs.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section id="page-jobs" class="page hidden">
+        <div class="welcome-row">
+          <div><h2>Job management</h2><p class="muted">Inspect, filter, and manage submitted jobs.</p></div>
+          <button class="primary-button" data-open-submit>+ Create job</button>
+        </div>
+        <div class="toolbar">
+          <input id="job-search" class="search-input" placeholder="Search by job ID or type...">
+          <select id="job-status-filter">
+            <option value="">All statuses</option><option value="queued">Queued</option>
+            <option value="running">Running</option><option value="completed">Completed</option>
+            <option value="cancelled">Cancelled</option><option value="dead">Dead</option>
+          </select>
+          <button id="jobs-refresh" class="secondary-button">Refresh</button>
+        </div>
+        <section class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>JOB ID</th><th>TYPE</th><th>STATUS</th><th>CREATED</th><th>ATTEMPTS</th><th></th></tr></thead>
+              <tbody id="jobs-table"><tr><td colspan="6" class="empty-cell">No jobs loaded.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="panel-footer"><span id="jobs-count" class="muted">0 jobs</span></div>
+        </section>
+      </section>
+
+      <section id="page-dead" class="page hidden">
+        <div class="welcome-row">
+          <div><h2>Dead letter queue</h2><p class="muted">Jobs that exhausted their retry attempts.</p></div>
+          <button id="dead-refresh" class="secondary-button">Refresh</button>
+        </div>
+        <section class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>JOB ID</th><th>TYPE</th><th>STATUS</th><th>ATTEMPTS</th><th>ERROR / ACTION</th></tr></thead>
+              <tbody id="dead-table"><tr><td colspan="5" class="empty-cell">No dead-letter jobs loaded.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section id="page-metrics" class="page hidden">
+        <div class="welcome-row">
+          <div><h2>Runtime metrics</h2><p class="muted">Raw Prometheus metrics exposed by NEXUS.</p></div>
+          <button id="metrics-refresh" class="secondary-button">Refresh metrics</button>
+        </div>
+        <section class="panel">
+          <pre id="metrics-output" class="metrics-output">Metrics will appear here after connecting.</pre>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div id="submit-modal" class="modal hidden">
+    <div class="modal-backdrop" data-close-submit></div>
+    <section class="modal-card">
+      <div class="modal-heading"><div><p class="eyebrow">NEW TASK</p><h2>Submit a job</h2></div><button class="icon-button" data-close-submit>x</button></div>
+      <form id="submit-form">
+        <label for="job-type">Job type</label>
+        <select id="job-type" required><option value="report_generation">report_generation</option></select>
+        <label for="job-payload">JSON payload</label>
+        <textarea id="job-payload" rows="6" spellcheck="false" required>{
+  "report_id": "nexus-demo-001",
+  "format": "pdf"
+}</textarea>
+        <label for="idempotency-key">Idempotency key <span class="muted">(optional)</span></label>
+        <input id="idempotency-key" placeholder="e.g. report-001">
+        <p id="submit-error" class="error-text"></p>
+        <div class="modal-actions"><button type="button" class="secondary-button" data-close-submit>Cancel</button><button type="submit" class="primary-button">Submit job</button></div>
+      </form>
+    </section>
+  </div>
+
+  <div id="detail-modal" class="modal hidden">
+    <div class="modal-backdrop" data-close-detail></div>
+    <section class="modal-card detail-card">
+      <div class="modal-heading"><div><p class="eyebrow">JOB INSPECTOR</p><h2>Job details</h2></div><button class="icon-button" data-close-detail>x</button></div>
+      <pre id="job-detail-output" class="detail-output">Loading...</pre>
+      <div class="modal-actions"><button id="cancel-job-button" class="secondary-button">Cancel job</button><button data-close-detail class="primary-button">Close</button></div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
