@@ -356,15 +356,21 @@ func buildAPIHandler(
 	protectedMux := http.NewServeMux()
 	protectedMux.Handle("GET /metrics", metricsHandler)
 	protectedMux.HandleFunc("POST /v1/jobs", server.createJob)
+	protectedMux.HandleFunc("GET /v1/jobs", server.listJobs)
+	protectedMux.HandleFunc("GET /v1/queue/stats", server.queueStats)
 	protectedMux.HandleFunc("GET /v1/jobs/{id}", server.getJob)
 	protectedMux.HandleFunc("GET /v1/jobs/dead", server.listDeadJobs)
 	protectedMux.HandleFunc("GET /v1/jobs/dead/page", server.listDeadJobsPage)
 	protectedMux.HandleFunc("POST /v1/jobs/{id}/retry", server.retryDeadJob)
 	protectedMux.HandleFunc("DELETE /v1/jobs/{id}", server.cancelJob)
 
-	// All routes except explicitly registered public routes require auth.
+	// Dashboard assets are public; API and metrics remain protected.
 	mux := http.NewServeMux()
-	mux.Handle("/", bearerAuth(token, protectedMux))
+	mux.HandleFunc("GET /v1/public/overview", server.publicOverview)
+	mux.HandleFunc("GET /v1/public/jobs", server.publicJobs)
+	mux.Handle("/v1/", bearerAuth(token, protectedMux))
+	mux.Handle("GET /metrics", bearerAuth(token, protectedMux))
+	mux.Handle("/", dashboardHandler())
 
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.HandleFunc("GET /readyz", server.ready)
