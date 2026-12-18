@@ -1,10 +1,37 @@
-﻿# NEXUS
+﻿# NEXUS — Durable Job Orchestration Platform
 
-NEXUS is a durable job orchestration system written in Go.
+**A Go-based job orchestration system designed for reliable asynchronous execution, concurrency control, and worker recovery.**
 
-It provides persistent job storage, concurrent workers, lease-based
-execution, retries, idempotent job creation, scheduling, cancellation,
-dead-letter handling, and operational metrics.
+NEXUS manages background jobs through persistent storage, concurrent workers, lease-based execution, retries, scheduling, and idempotent job creation.
+
+It is built to address a core backend engineering problem: **how do you process background work reliably when workers crash, requests are repeated, or multiple workers compete for jobs?**
+
+### Live Demo
+
+- **Dashboard:** https://nexus-demo-mcic.onrender.com/
+- **Repository:** https://github.com/dharshini0107/NEXUS
+
+The public dashboard provides read-only visibility into job activity and aggregate queue statistics. Job-management operations and metrics remain protected by bearer-token authentication.
+
+### Tech Stack
+
+- **Language:** Go
+- **Databases:** PostgreSQL, SQLite
+- **Deployment:** Docker, Docker Compose, Render
+- **Testing:** Go testing, PostgreSQL integration tests, GitHub Actions CI
+- **Frontend:** HTML, CSS, JavaScript
+
+### Key Engineering Concepts
+
+- Durable job persistence
+- Concurrent job claiming
+- Lease management, heartbeats, and fencing tokens
+- Retry handling with exponential backoff
+- Idempotency and request fingerprinting
+- Scheduled execution
+- Dead-letter handling and recovery
+- Graceful worker shutdown
+- API authentication and resource limits
 
 ## Architecture
 
